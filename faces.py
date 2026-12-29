@@ -27,6 +27,8 @@ CLUES = dict(
 )
 # Over 0.6, in scenes from films, 92 of 100 faces get their name, also from the side and in the dark, and of 250 strangers 1 gets one. Over 0.3 that is 93 and 3.
 MAYBE, SURE = 0.3, 0.6
+# how clear (the length of SFace's numbers) a face in a picture from the title has to be to learn from it
+CLEAR = 9.5
 
 
 def overlap(a, b):
@@ -235,11 +237,14 @@ def name(faces, cast, said=None, width=1280, scenes=None):
 
 
 def certain(faces, cast, said, width):
-    """[(name, numbers)]: who in a picture from the title itself is surely somebody of the cast, by their photos alone, and clear enough to learn from. Of 620
-    such faces a much stronger model found none wrong."""
+    """[(name, numbers)]: who in a picture from the title itself is surely somebody of the cast, by their photos alone, and clear enough to learn from. A blurry
+    face looks like every other blurry one, so with a lower limit a single still made strangers look like that person.
+    """
     named = {tuple(p["box"]): p["name"] for p in name(faces, cast, said, width) if p["sure"]}
     return [
-        (named[box], v) for f, v in faces if (box := tuple(float(x) for x in f[:4])) in named and v[2] >= 8
+        (named[box], v)
+        for f, v in faces
+        if (box := tuple(float(x) for x in f[:4])) in named and v[2] >= CLEAR
     ]
 
 

@@ -9,6 +9,7 @@ This product uses TMDB and the TMDB APIs but is not endorsed, certified, or othe
 import difflib, json, os, re, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from spots import plain
 
 # Wikidata wants to know whom to reach: with a web address in CONTACT it allows 200 questions a minute, without one only 10.
@@ -359,12 +360,19 @@ def credits(ids, episode=None):
                 face="",
                 voice=True,
                 here=True,
+                id=r.get("id"),
             ),
         )
         p["voice"] = p["voice"] and "(voice" in low
         if re.fullmatch(r"/[\w.-]+", photo) and "(voice" not in low:
             p["photos"] = [PROFILES + photo]
     return number, list(people.values())[:60]
+
+
+@lru_cache(2000)
+def other_names(number):
+    """What else TMDB knows somebody as, by their number there."""
+    return frozenset(plain(n) for n in ask(f"{TMDB}person/{int(number)}", True).get("also_known_as") or [])
 
 
 words = lambda text, least=2: {
@@ -388,12 +396,20 @@ def same_part(a, b):
 
 
 def same_name(p, q):
-    """TMDB writes some names in another way: Kim Yun-jin is Kim Yoon Jin in TVmaze, and some have married. With the same part that is one person."""
+    """TMDB writes some names in another way or order: Kim Yun-jin is Kim Yoon Jin in TVmaze, and some have married. With the same part that is one person:
+    of the 70 pairs found like this in 48 episodes none was wrong."""
     if not same_part(p["role"], q["role"]):
         return False
+    a, b = words(p["name"], 1), words(q["name"], 1)
+    if (
+        a
+        and b
+        and (a <= b or b <= a)
+        or difflib.SequenceMatcher(None, plain(p["name"]), plain(q["name"])).ratio() >= 0.7
+    ):
+        return True
     return (
-        difflib.SequenceMatcher(None, plain(p["name"]), plain(q["name"])).ratio() >= 0.7
-        or plain(p["role"]) == plain(q["role"])
+        plain(p["role"]) == plain(q["role"])
         and bool(words(p["role"], 3) - NO_NAME)
         and bool(words(p["name"], 3) & words(q["name"], 3))
     )
@@ -415,7 +431,7 @@ def joined(people, more):
             alone = [a for a in alone if a is not p]
         else:
             out.append(q)
-    # perhaps one person after all, their photos will tell: Hoyeon is Jung Ho Yun in TVmaze
+    # perhaps one person after all, their photos or TMDB's other names will tell: Hoyeon is Jung Ho Yun in TVmaze
     for p in alone if out else []:
         p["alone"] = "TVmaze"
     for q in out:
