@@ -18,7 +18,7 @@ kept or written down. The faces of the cast are read when somebody presses X-Ray
 watched the title. What is saved is in store.py and spots.py. All settings are at the top of this file, in share.py and in cast.py.
 """
 
-import base64, collections, contextlib, hashlib, ipaddress, itertools, json, os, queue, re, threading, time
+import base64, collections, contextlib, hashlib, ipaddress, itertools, json, os, queue, re, signal, threading, time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import cv2, numpy as np
@@ -29,7 +29,7 @@ from spots import CUT, cant_tell, near, plain, together
 from store import Store
 from uses import Uses
 
-VERSION = "1.1"
+VERSION = "1.1.1"
 MOST = 1_500_000  # bytes in one question
 # so many pictures at the same time, about 350 MB of memory each
 READERS = int(os.environ.get("READERS", "1"))
@@ -870,7 +870,20 @@ class Handler(BaseHTTPRequestHandler):
         patience.done(self.connection)
         path = self.inside()
         if path == "/health":
-            self.answer(dict(ok=True, version=VERSION, faces=len(met), shares=common.on, **store.counts()))
+            self.answer(
+                dict(
+                    ok=True,
+                    version=VERSION,
+                    faces=len(met),
+                    shares=common.on,
+                    **store.counts(),
+                    **(
+                        dict(apps=uses.told(None if self.app == next(iter(KEYS.values())) else self.app))
+                        if self.app
+                        else {}
+                    ),
+                )
+            )
         else:
             self.answer(dict(error="unknown"), 404)
 
@@ -906,6 +919,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise Wrong("not an object")
             said = tell(body, self.home())
+            if self.app and tell is tell_who and isinstance(said, dict) and not said["more"]:
+                uses.looked(self.app, any(p["sure"] for p in said["people"]))
             self.answer(*(said if isinstance(said, tuple) else (said,)))
         except (Wrong, ValueError, RecursionError) as e:
             self.answer(
@@ -940,6 +955,13 @@ class Server(ThreadingHTTPServer):
         self.shutdown_request(request)
 
 
+def stop(*_):
+    """Docker wants us to end: the numbers of the last minutes are written down first."""
+    if uses.lock.acquire(timeout=3):
+        uses.write()
+    os._exit(0)
+
+
 def forget(now):
     """Titles nobody watched for two days, and the faces only they needed. If there are very many faces, the oldest go sooner."""
     with titles_lock:
@@ -960,6 +982,7 @@ def tidy():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
     cv2.setNumThreads(THREADS)
     threading.Thread(target=tidy, daemon=True).start()
     threading.Thread(target=uses.keep, daemon=True).start()

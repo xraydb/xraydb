@@ -276,7 +276,7 @@ async function look(about, picture) {
 You can run one server for everybody who uses your app. It has to be reachable from outside then:
 
 1. Put it behind https with a proxy such as Caddy, nginx or Traefik.
-2. Set `KEY`. The address for your app is `https://xray.example.com/api/KEY` then, and without the key nobody gets an answer. If several apps use your server, give each its own: `KEY: "My Player: key-one, Other App: key-two"`. `docker compose exec xray python uses.py` shows how many homes used which app.
+2. Set `KEY`. The address for your app is `https://xray.example.com/api/KEY` then, and without the key nobody gets an answer. If several apps use your server, give each its own: `KEY: "My Player: key-one, Other App: key-two"`. Open `/health` with the first key to see how many homes, pictures and finds came from each app. With another key you only see that app's own numbers.
 3. Set `PROXY_HEADER` to the header in which your proxy says who is asking, usually `X-Forwarded-For`. Each home may ask 30 times a minute.
 4. Make sure nobody gets around the proxy: write `ports: ["127.0.0.1:8791:8791"]` if it runs on the same machine.
 

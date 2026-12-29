@@ -1,9 +1,11 @@
 """How many homes use which app (KEY can have one key for each). The homes are only in memory, scrambled, and gone the next day; the file only
-gets the numbers. To see them:  docker compose exec xray python uses.py"""
+gets the numbers. To see them:  docker compose exec xray python uses.py  or /health with the key of the app; the first key in KEY sees all of them.
+"""
 
 import collections, hashlib, os, secrets, sqlite3, threading, time
 
-TABLE = "CREATE TABLE IF NOT EXISTS apps(name TEXT NOT NULL, day INT NOT NULL, homes INT NOT NULL, questions INT NOT NULL, PRIMARY KEY(name, day)) WITHOUT ROWID;"
+TABLE = "CREATE TABLE IF NOT EXISTS apps(name TEXT NOT NULL, day INT NOT NULL, homes INT NOT NULL, questions INT NOT NULL, PRIMARY KEY(name, day)) WITHOUT ROWID;\
+    CREATE TABLE IF NOT EXISTS app_pictures(name TEXT NOT NULL, day INT NOT NULL, pictures INT NOT NULL, found INT NOT NULL, PRIMARY KEY(name, day)) WITHOUT ROWID;"
 KEEP = 400  # days
 
 
@@ -13,9 +15,11 @@ class Uses:
         self.new(0)
 
     def new(self, day):
-        self.day, self.homes, self.asked, self.salt = (
+        self.day, self.homes, self.asked, self.pictures, self.found, self.salt = (
             day,
             collections.defaultdict(set),
+            collections.Counter(),
+            collections.Counter(),
             collections.Counter(),
             secrets.token_bytes(16),
         )
@@ -29,6 +33,11 @@ class Uses:
             self.homes[app].add(hashlib.sha256(self.salt + home.encode()).digest()[:8])
             self.asked[app] += 1
 
+    def looked(self, app, found):
+        with self.lock:
+            self.pictures[app] += 1
+            self.found[app] += bool(found)
+
     def write(self):
         for app, homes in self.homes.items():
             self.ask(
@@ -38,9 +47,39 @@ class Uses:
                 len(homes),
                 self.asked[app],
             )
+        for app, n in self.pictures.items():
+            self.ask(
+                "INSERT INTO app_pictures VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET pictures = pictures + excluded.pictures, found = found + excluded.found",
+                app,
+                self.day,
+                n,
+                self.found[app],
+            )
         # they are in the file now, so nothing is lost or counted twice after a restart. The homes are scrambled anew then, so there the higher number stays
         self.asked.clear()
-        self.ask("DELETE FROM apps WHERE day < ?", self.day - KEEP)
+        self.pictures.clear()
+        self.found.clear()
+        for table in ("apps", "app_pictures"):
+            self.ask(f"DELETE FROM {table} WHERE day < ?", self.day - KEEP)
+
+    def told(self, app=None):
+        """{app: {today: {homes, pictures, found}, all: {pictures, found}}}, of all or of one. found: pictures with somebody in them we know."""
+        today = int(time.time() // 86400)
+        with self.lock:
+            self.write()
+        rows = self.ask(
+            "SELECT name, SUM(CASE day WHEN ? THEN homes ELSE 0 END), SUM(CASE day WHEN ? THEN pictures ELSE 0 END), SUM(CASE day WHEN ? THEN found ELSE 0 END), SUM(pictures), SUM(found) FROM (SELECT name, day, homes, COALESCE(pictures, 0) AS pictures, COALESCE(found, 0) AS found FROM apps LEFT JOIN app_pictures USING (name, day)) GROUP BY name ORDER BY 5 DESC",
+            today,
+            today,
+            today,
+        )
+        return {
+            name: dict(
+                today=dict(homes=homes, pictures=pictures, found=found), all=dict(pictures=every, found=known)
+            )
+            for name, homes, pictures, found, every, known in rows
+            if app in (None, name)
+        }
 
     def keep(self):
         while True:
@@ -53,15 +92,15 @@ if __name__ == "__main__":
     rows = (
         sqlite3.connect(os.environ.get("DATA", "data") + "/xray.db")
         .execute(
-            "SELECT day, name, homes, questions FROM apps WHERE day > ? ORDER BY day DESC, homes DESC",
+            "SELECT day, name, homes, questions, COALESCE(pictures, 0), COALESCE(found, 0) FROM apps LEFT JOIN app_pictures USING (name, day) WHERE day > ? ORDER BY day DESC, homes DESC",
             (int(time.time() // 86400) - 14,),
         )
         .fetchall()
     )
-    for day, name, homes, questions in rows:
+    for day, name, homes, questions, pictures, found in rows:
         print(
             time.strftime("%Y-%m-%d", time.gmtime(day * 86400)),
-            f"{homes:>7} homes {questions:>8} questions  {name}",
+            f"{homes:>7} homes {questions:>8} questions {pictures:>8} pictures, {found} with somebody we know  {name}",
         )
     if not rows:
         print("nobody yet, or KEY is empty (the numbers come every five minutes)")
