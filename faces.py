@@ -26,7 +26,8 @@ CLUES = dict(
     none=((33.87, 6.89, 0, 0, -0.69), (11.779, 0.594, -0.659, 0.85, -9.907)),
 )
 # Over 0.6, in scenes from films, 92 of 100 faces get their name, also from the side and in the dark, and of 250 strangers 1 gets one. Over 0.3 that is 93 and 3.
-MAYBE, SURE = 0.3, 0.6
+# ASK: from here on a face gets a "?": half of those are one of the names on it, the others mostly extras
+MAYBE, SURE, ASK = 0.3, 0.6, 0.2
 # how clear (the length of SFace's numbers) a face in a picture from the title has to be to learn from it
 CLEAR = 9.5
 
@@ -190,15 +191,11 @@ def alike(faces, people):
     return edge, (sface - 0.11) / 0.89
 
 
-def name(faces, cast, said=None, width=1280, scenes=None):
-    """faces: [(face, numbers)], cast: {name: [numbers, one for each photo]}, said: {name: how often the character is mentioned, None
-    if that says nothing}, or None without subtitles, scenes: {name: [numbers of their face in pictures from the title itself]}. Nobody can be in the picture twice, so the clearest face goes first.
-    """
+def likely(faces, cast, said=None, width=1280, scenes=None):
+    """([names], how likely each face is each of them), see name()."""
     names = [n for n, photos in cast.items() if photos]
-    out = []
-    taken = set()
     if not names or not faces:
-        return out
+        return [], None
     person, nobody = CLUES["subtitles" if said else "none"]
     told = [(said or {}).get(n) for n in names]
     count = np.array([t or 0 for t in told]) + 0.5
@@ -217,6 +214,25 @@ def name(faces, cast, said=None, width=1280, scenes=None):
     top = np.maximum(score.max(1), nobody)
     chances = np.exp(score - top[:, None])
     chances /= chances.sum(1, keepdims=True) + np.exp(nobody - top)[:, None]
+    return names, chances
+
+
+def name(faces, cast, said=None, width=1280, scenes=None, doubts=None, wrong=()):
+    """faces: [(face, numbers)], cast: {name: [numbers, one for each photo]}, said: {name: how often the character is mentioned, None
+    if that says nothing}, or None without subtitles, scenes: {name: [numbers of their face in pictures from the title itself]}. Nobody can be in the picture twice, so the clearest face goes first.
+    doubts: a list that gets (box, [(name, chance)]) of whoever has no sure name but looks a bit like somebody: up to three who aren't in the picture already.
+    wrong: [(name, numbers)] of faces that surely aren't this person, because somebody said so. Without numbers: nobody in this picture is.
+    """
+    names, chances = likely(faces, cast, said, width, scenes)
+    out, taken, sure = [], set(), {}
+    if not names:
+        return out
+    for n, seen in wrong:
+        if n in names:
+            chances[
+                [i for i, (_, v) in enumerate(faces) if seen is None or same_face([v], [seen])],
+                names.index(n),
+            ] = 0
     for i in np.argsort(-chances.max(1)):
         best = int(np.argmax(chances[i]))
         chance = float(chances[i, best])
@@ -224,6 +240,8 @@ def name(faces, cast, said=None, width=1280, scenes=None):
         if best in taken or chance < MAYBE:
             continue
         taken.add(best)
+        if chance >= SURE:
+            sure[int(i)] = best
         out.append(
             dict(
                 name=names[best],
@@ -233,6 +251,15 @@ def name(faces, cast, said=None, width=1280, scenes=None):
                 box=[float(v) for v in faces[i][0][:4]],
             )
         )
+    most = max(f[2] for f, _ in faces)
+    for i, (f, _) in enumerate(faces) if doubts is not None else ():
+        best = [int(k) for k in np.argsort(-chances[i]) if k not in sure.values() and chances[i, k] >= 0.05][
+            :3
+        ]
+        if i not in sure and best and chances[i, best[0]] >= ASK and f[2] >= most / 2:
+            doubts.append(
+                ([float(v) for v in f[:4]], [(names[k], round(float(chances[i, k]), 2)) for k in best])
+            )
     return sorted(out, key=lambda p: (not p["sure"], -p["size"]))
 
 

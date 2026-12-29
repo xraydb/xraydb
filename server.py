@@ -1,36 +1,47 @@
 """X-Ray server: gets one small picture of a paused video from an app and answers with the names of the people in it.
 
-    POST /cast  {ids, season, episode, people, roles, now, length, real, language}  ->  {title, people: [{name, role, photo, real}], spots: [[length, second, [names], homes]], more, tmdb, voices}
-    POST /look  {title, image, at, length, soon, real, language}                    ->  {people: [{name, role, photo, real, chance, sure, size, box}], faces, known, more}
+    POST /look  {ids, season, episode, at, length, pictures, people, roles, real, language}  ->  {heading, cards, credit, next, hint; people: [{name, role, photo, ids, real, chance, sure, size, box}], maybe, around, faces, known, empty, more, tmdb, voices}
+    POST /cast  {ids, season, episode, length, people, roles, now, real, language}  ->  {title, people: [{name, role, photo, ids, real}], spots: [[length, second, [names], homes]], more, tmdb, voices, hint}
 
+An app only needs /look and shows its cards, see cards.py. pictures: [{at, image}], none at first: then the answer tells who was found around that second before.
+next says what the app does now: wait so many seconds, add the pictures from these seconds, so wide, and ask again. Without next it's done. So all rules about that are
+here, see what_next(), and apps don't need an update when they change. A picture the app couldn't take is only {at}. The rest of the answer is for apps that
+make everything themselves: people are in the picture closest to at, around are others from the same scene, and maybe: [{photo, face, box, options}] are faces
+it isn't sure about (doubt.py).
+report: if somebody says that's not them, the app sends this back with the same question. Then that face isn't called that any more, see take_back().
+/cast has everybody who plays in a title and all those places at once, and its title can be sent to /look instead of the ids: that's how apps did it before
+version 1.3. They send one image, get no cards and no next, and maybe only with "maybe": true.
 people, roles: a film's main actors on the person's own server and whom they play. now: somebody pressed, so the faces
 are read at once and the answer doesn't wait for the rest of the cast. spots: who was found where before, by people who
 watched this title here or, with SHARE_LISTS on (share.py), on any other server. An app can show them at once and send its
 picture while they are on the screen.
-soon: like now, for /look; whoever asks again gets the others. more: some of the cast is still being looked up. tmdb: some of
+soon: like now, for /look with title; whoever asks again gets the others. more: some of the cast is still being looked up, and with ids: somebody has no name yet. tmdb: some of
 it is from TMDB, which wants to be named. voices: a cartoon, so nobody can be seen. box: where the face is in the picture:
-left, top, width and height in thousandths.
+left, top, width and height in thousandths. empty: there is nothing to see in the picture, as with copy-protected video, so people are those others found there.
+ids: somebody's number at TMDB. hint: what would help, for whoever writes the app.
 real: only if the app asks for it with "real": true, and only for a part that is somebody who lived: {name, about, born, photo, by, page,
 ending: {about, died}} in that language. ending gives the end away, so it is for after the film.
 
 It only compares with the cast of that one title: with their photos, and with their faces in pictures from the title itself, which it finds with those
-photos. The picture somebody sends is thrown away as soon as the faces are read, and nothing about who asked is kept or written down. The faces of the
+photos. The picture somebody sends is thrown away as soon as the faces are read. Only in memory, the numbers of those faces stay for two minutes and the
+cut-out of a doubtful one for ten (doubt.py). Nothing about who asked is kept or written down. The faces of the
 cast are read when somebody presses X-Ray, are only in memory, and gone two days after somebody last watched the title. What is saved is in store.py and spots.py. All settings are at the top of this file, in share.py and in cast.py.
 """
 
-import base64, collections, contextlib, hashlib, ipaddress, itertools, json, os, queue, re, signal, threading, time
+import base64, collections, contextlib, hashlib, ipaddress, itertools, json, os, queue, random, re, signal, threading, time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import cv2, numpy as np
-import cast as casts, faces
+import cards, cast as casts, doubt, faces
 from limit import Limit, Patience
 from share import Shared
 from spots import CUT, cant_tell, near, plain, together
 from store import Store
 from uses import Uses
 
-VERSION = "1.2.2"
-MOST = 1_500_000  # bytes in one question
+VERSION = "1.3.0"
+# bytes in one question: three pictures fit even with the best quality. The front doors have the same limit
+MOST = 3_000_000
 # so many pictures at the same time, about 350 MB of memory each
 READERS = int(os.environ.get("READERS", "1"))
 # processor cores for one picture; with one reader the cast photos get only one
@@ -55,16 +66,23 @@ def keys_of(text):
 
 # if there are any, one has to be in the address: https://xray.example.com/api/KEY
 KEYS = keys_of(os.environ.get("KEY", ""))
-# so many questions a minute from one home, 0: no limit
-PER_HOME = Limit(int(os.environ.get("PER_HOME", "30")), 60)
+# so many questions a minute from one home, 0: no limit. One pause can be ten
+PER_HOME = Limit(int(os.environ.get("PER_HOME", "60")), 60)
 WRONG = Limit(30, 60)  # wrong keys from one home, so nobody can try them all
 # how a cast is put together: what was saved another way is read again
-RULES = 2
+RULES = 3
+# so many seconds from a pause it's still the same scene, and the two pictures that help most are from there
+AROUND, BESIDE = 5, 4
+# so many homes or servers looked at the same moment, and nobody has to look there any more, except this share
+ENOUGH, AGAIN = 4, 0.1
+# in a picture less wide than the first some faces are too small, and with more than the second it finds nobody else
+SMALL, WIDE = 1280, 1600
 UNREAD = 6  # so many casts one home may have looked up at the same time
 # behind a proxy: the header it writes the visitor's address into, such as X-Forwarded-For
 PROXY = os.environ.get("PROXY_HEADER", "").strip()
 # web pages that may ask from a browser, such as https://jellyfin.example.com
 WEB_APPS = [a.strip().rstrip("/") for a in os.environ.get("WEB_APPS", "").split(",") if a.strip()]
+PAGE = "a web page that isn't in WEB_APPS"
 IDS = {"Imdb": "tt[0-9]{5,10}", "Tvdb": "[0-9]{1,9}", "Tmdb": "[0-9]{1,9}"}
 DAY, SALT = 86400, os.urandom(16)  # the salt is new at every start
 store = Store(os.environ.get("DATA", "data") + "/xray.db")
@@ -85,10 +103,19 @@ hurry = []  # one entry for everybody who waits for the faces of a cast
 # true stories are looked up one after another; {which one: when it may be looked up again}
 stories, looking = ThreadPoolExecutor(1), {}
 sights = ThreadPoolExecutor(1)  # so are the pictures from the titles themselves
+album = doubt.Album()  # cut-outs of faces it isn't sure about
+# the faces in the pictures of the last two minutes, in numbers
+read, read_lock = collections.OrderedDict(), threading.Lock()
+# {report: (title, [names], numbers of the face, second, length, when)} of the last hour: what somebody can say is wrong
+claims = collections.OrderedDict()
 
 
 class Wrong(Exception):
-    """The question makes no sense."""
+    """The question makes no sense. hint: what to do about it."""
+
+    def __init__(self, what, hint):
+        super().__init__(what)
+        self.hint = hint
 
 
 class Busy(Exception):
@@ -207,29 +234,31 @@ def two_by_two(places):
     yield from jobs
 
 
-def film_of(imdb):
-    """(whether it is from TMDB, who is in a film as {name: {role, photos, voice}}), the same for everybody who watches it: from TMDB if we have
-    a key, else or if that doesn't work from Wikidata. imdb: its number there, or "tmdb" and the number at TMDB.
-    """
+def film_of(imdb, ids):
+    """(whether it is from TMDB, who is in a film as {name: {role, photos, voice, id}}, None), the same for everybody who watches it: from TMDB if we have
+    a key, else or if that doesn't work from Wikidata. imdb: its number there, or "tmdb" and the number at TMDB. If it's no film but an episode with these
+    ids, nobody and what cast.show_of() says."""
     if casts.KEY:
         try:
-            ids = dict(Tmdb=imdb[4:]) if imdb.startswith("tmdb") else dict(Imdb=imdb)
+            film = dict(Tmdb=imdb[4:]) if imdb.startswith("tmdb") else dict(Imdb=imdb)
             rows = store.noted(
                 "titles",
-                "credits " + imdb,
+                f"credits{RULES} {imdb}",
                 lambda: {
-                    p["name"]: dict(role=p["role"], photos=p["photos"], voice=p["voice"])
-                    for p in casts.credits(ids)[1]
+                    p["name"]: dict(role=p["role"], photos=p["photos"], voice=p["voice"], id=p["id"])
+                    for p in casts.credits(film)[1]
                 },
                 30,
             )
             if rows:
-                return True, rows
+                return True, rows, None
+            if ids and (own := casts.show_of(ids)):
+                return False, {}, own
         except Exception as e:
             print("TMDB doesn't answer:", type(e).__name__, str(e)[:60], flush=True)
         if imdb.startswith("tmdb"):
-            return False, {}
-    return False, store.noted("titles", "film " + imdb, lambda: casts.film(imdb), 30)
+            return False, {}, None
+    return False, store.noted("titles", "film " + imdb, lambda: casts.film(imdb), 30), None
 
 
 voices_of = lambda people: {p["name"] for p in people if p.get("voice")}
@@ -248,12 +277,13 @@ class Title:
         )
         # who: at least the main people are known. heard: how often their characters are named. listed: everybody. first: the main people's faces. likely: those of all
         # whose name is said. whole: all photos are found. ready: all faces are known.
+        # begun: when it began to learn their faces
         self.people, self.known, self.said, self.failed, self.begun, self.door, self.pen = (
             [],
             {},
             None,
             False,
-            False,
+            0,
             threading.Lock(),
             threading.Lock(),
         )
@@ -265,6 +295,8 @@ class Title:
         self.by = {}  # films only: the photo somebody is known by
         self.scenes = {}  # their faces in pictures from the title itself
         self.places, self.number = [], None  # where those pictures are, and TMDB's number of a show
+        self.bare = False  # these are the numbers of a show, but which episode?
+        self.wrong = []  # [(name, numbers of a face, homes that said so, second)]: that's not them
         # IMDb's number of the film or the whole show, and by language whom somebody plays in real life
         self.story, self.real = None, {}
         # the roles only help with the subtitles: they come from somebody's app, so nobody else sees them
@@ -301,6 +333,7 @@ class Title:
                         ids.get("Imdb") or casts.KEY and ids.get("Tmdb") and "tmdb" + ids["Tmdb"] or None,
                         want["people"],
                         now,
+                        ids,
                     )
         except Exception as e:
             self.failed = True
@@ -369,17 +402,27 @@ class Title:
             }
         self.heard.set()
 
-    def show(self, ids, episode):
+    def own(self, ids, episode=None):
+        """The numbers of the show, with season and episode, if the app sent those of the episode itself."""
+        try:
+            return desk.submit(casts.show_of, ids, episode).result(6)
+        except Exception as e:
+            print("whose episode this is:", type(e).__name__, str(e)[:60], flush=True)
+
+    def show(self, ids, episode, sure=False):
+        fits = True
         imdb = ids.get("Imdb")
         texts = desk.submit(casts.subtitles, imdb, *episode) if imdb else None
         more = desk.submit(casts.credits, ids, episode) if casts.KEY else None
         try:
-            self.shared, found, people = casts.show(ids, *episode)
+            self.shared, found, people, fits = casts.show(ids, *episode)
         except Exception as e:
             if not more:
                 raise
             self.shared, found, people = None, imdb, []
             print("TVmaze doesn't answer:", type(e).__name__, str(e)[:60], flush=True)
+        if not fits and not sure and (own := self.own(ids, episode)):
+            return self.show(*own, True)
         # nobody waits long for the last guests
         try:
             number, others = more.result(3 if people else 20) if more else (None, [])
@@ -396,6 +439,7 @@ class Title:
         self.tmdb = bool(others)
         self.shared = self.shared or (f"tmdb{number}:{episode[0]}:{episode[1]}" if others else None)
         common.of(self.shared)
+        self.ask_names()
         self.voices = voices_of(self.people)
         self.whole.set()
         self.who.set()
@@ -406,12 +450,12 @@ class Title:
         else:
             self.keep(found)
 
-    def film(self, imdb, names, now):
+    def film(self, imdb, names, now, ids):
         self.shared = imdb
         self.story = imdb if imdb and imdb.startswith("tt") else None
         common.of(imdb)
         texts, rows = desk.submit(casts.subtitles, imdb) if self.story else None, (
-            desk.submit(film_of, imdb) if imdb else None
+            desk.submit(film_of, imdb, None if names else ids) if imdb else None
         )
         self.people = main = [dict(name=n, role="", photos=[], face="", voice=False) for n in names]
         self.asked = {p["name"]: desk.submit(self.look_up, p) for p in main[:12]}
@@ -420,15 +464,27 @@ class Title:
         if main:
             self.lines(texts)
         try:
-            self.tmdb, rows = rows.result() if rows else (False, {})
+            self.tmdb, rows, own = rows.result() if rows else (False, {}, None if main else self.own(ids))
         except Exception as e:
             if not main:
                 raise
-            rows = None
+            rows = own = None
             print("Wikidata doesn't answer:", type(e).__name__, str(e)[:60], flush=True)
+        if own and own[1]:
+            return self.show(*own, True)
+        # nobody: people from all episodes in one title would only be a mess
+        if own:
+            self.bare, self.shared = True, None
         mine = {plain(p["name"]): p for p in main}
         others = [
-            dict(name=n, role=r["role"], photos=r["photos"], face="", voice=r.get("voice", False))
+            dict(
+                name=n,
+                role=r["role"],
+                photos=r["photos"],
+                face="",
+                voice=r.get("voice", False),
+                id=r.get("id"),
+            )
             for n, r in (rows or {}).items()
             if plain(n) not in mine
         ]
@@ -441,10 +497,12 @@ class Title:
                         role=r["role"],
                         voice=r.get("voice", False),
                         photos=(p["photos"] + from_tmdb(r["photos"]))[:2] or r["photos"],
+                        id=r.get("id"),
                     )
             self.voices = voices_of(main + others)
             self.known = {n: v for n, v in self.known.items() if n not in self.voices}
         self.people = main + others
+        self.who.set()
         self.lines(texts)
         self.asked = {
             **self.asked,
@@ -463,7 +521,7 @@ class Title:
                 [mine[plain(n)].update(photos=a) for n, a in found.items()]
         self.people = [p for p in self.people if p["photos"] or p["name"] not in lost]
         self.whole.set()
-        if rows is None:
+        if rows is None or self.bare:
             self.until = time.time() + 900
         else:
             self.keep(imdb)
@@ -507,7 +565,7 @@ class Title:
                 raise Busy
             try:
                 threading.Thread(target=self.meet, daemon=True).start()
-                self.begun = True
+                self.begun = time.time()
             except RuntimeError:
                 meeting.release()
                 raise Busy
@@ -557,7 +615,8 @@ class Title:
                     1000,
                 )
                 self.greet(unknown(), 1, 1100)
-                self.one_person(self.same_face)
+                # so next time they are one from the start
+                self.one_person(self.same_face) and self.keep(self.story)
             finally:
                 extras.release()
         else:
@@ -575,7 +634,7 @@ class Title:
         those photos alone, is compared with that face too from now on."""
         t, found_in, n = time.time(), {}, 0
         try:
-            self.one_person(self.same_names)
+            self.one_person(self.same_names) and self.keep(self.story)
         except Exception as e:
             print("no other names:", type(e).__name__, str(e)[:60], flush=True)
         try:
@@ -599,8 +658,26 @@ class Title:
             flush=True,
         )
 
+    def ask_names(self):
+        """TMDB's other names of whoever is alone with the same part, all at once and for a second at most, so they are one person in the first answer already.
+        Whoever isn't found in time is asked for again when nobody waits, see look_around()."""
+        left = [p for p in self.people if p.get("alone") == "TVmaze"]
+        jobs = {
+            q["id"]: desk.submit(casts.other_names, q["id"])
+            for q in self.people
+            if q.get("alone") == "TMDB"
+            and q.get("id")
+            and any(casts.same_part(p["role"], q["role"]) for p in left)
+        }
+        if not jobs:
+            return
+        wait(jobs.values(), 1)
+        known = {i: j.result() for i, j in jobs.items() if j.done() and not j.exception()}
+        self.one_person(lambda p, q: plain(p["name"]) in known.get(q.get("id"), ()))
+
     def one_person(self, same):
-        """Somebody TVmaze and TMDB know under different names, with the same part."""
+        """Somebody TVmaze and TMDB know under different names, with the same part. Whether there was one."""
+        before = len(self.people)
         for q in [q for q in self.people if q.get("alone") == "TMDB"]:
             p = next(
                 (
@@ -621,11 +698,13 @@ class Title:
             p.update(
                 here=True,
                 also=q["name"],
+                id=q.get("id"),
                 alone=None,
                 photos=p["photos"] or ([] if p["voice"] else q["photos"]),
             )
             self.people = [r for r in self.people if r is not q]
             print("one person:", p["name"], "=", q["name"], flush=True)
+        return len(self.people) < before
 
     def same_face(self, p, q):
         return (
@@ -707,16 +786,15 @@ def number(v, low, high):
 def wanted(body):
     """What somebody is watching, with everything thrown out that isn't an ID, a number or a name."""
     ids, listed = body.get("ids"), body.get("people")
-    ids = (
-        {k: str(ids[k]) for k, form in IDS.items() if re.fullmatch(form, str(ids.get(k) or ""))}
-        if isinstance(ids, dict)
-        else {}
-    )
+    ids = {str(k).lower(): str(v or "").strip() for k, v in ids.items()} if isinstance(ids, dict) else {}
+    ids = {k: ids[k.lower()] for k, form in IDS.items() if re.fullmatch(form, ids.get(k.lower(), ""))}
     episode = None
     if body.get("episode") is not None:
         episode = number(body.get("season"), 0, 9999), number(body["episode"], 0, 99999)
         if None in episode:
-            raise Wrong("season or episode")
+            raise Wrong(
+                "season or episode", "Both have to be numbers, such as 1 and 2, without quotation marks."
+            )
         episode = [int(n) for n in episode]
     listed = (
         list(
@@ -730,11 +808,31 @@ def wanted(body):
         else []
     )
     if not ids and not listed:
-        raise Wrong("no ids")
+        raise Wrong(
+            "no ids",
+            'Send at least one of these: "ids": {"Imdb": "tt0120737", "Tvdb": "75760", "Tmdb": "1100"}. For an episode those of the show, with season and episode.',
+        )
     # only for titles without another
     if ids.get("Imdb") or episode and ids.get("Tvdb"):
         ids.pop("Tmdb", None)
     return dict(ids=ids, episode=episode, people=listed)
+
+
+def title_for(body, now, asker):
+    """The title a question is about, by its numbers: the same one for everybody who sends the same."""
+    want, roles = wanted(body), body.get("roles")
+    roles = (
+        {n: r[:80] for n, r in roles.items() if n in want["people"] and isinstance(r, str)}
+        if isinstance(roles, dict)
+        else {}
+    )
+    return find(
+        hashlib.sha256(json.dumps([want, roles] if roles else want).encode()).hexdigest()[:32],
+        want,
+        now,
+        roles,
+        asker,
+    )
 
 
 def spots_of(title, length):
@@ -791,36 +889,71 @@ def real_people(title, body):
     return found
 
 
+def person(p, real, **more):
+    """Somebody of the cast, as an app gets them."""
+    return {
+        "name": p["name"],
+        "role": p["role"],
+        "photo": p["face"],
+        "ids": {"Tmdb": str(p["id"])} if p.get("id") else {},
+        **more,
+        **real.get(p["name"], {}),
+    }
+
+
+when = lambda body: (number(body.get("at"), 0, 86400), number(body.get("length"), 60, 86400))
+
+
+def advice(title, body, img=None, nothing=False, missing=False):
+    """{hint: what would help to find more people, trouble: the same in a few words, which do_POST takes out for uses.py}, or nothing if all is well."""
+    said = {}
+    if title.failed:
+        said[""] = "TVmaze, TMDB or Wikidata doesn't answer right now. Ask again in a minute."
+    elif title.bare:
+        said["shows without season and episode"] = (
+            "These are the numbers of a show, so send season and episode too."
+        )
+    elif title.whole.is_set() and not title.people:
+        said["titles nobody knows"] = (
+            "Nobody knows who plays in this. For an episode, send the numbers of the show, with season and episode."
+            + ("" if casts.KEY else " This server has no TMDB_KEY, so there are many films it doesn't know.")
+        )
+    if missing:
+        said["pictures the app couldn't take"] = (
+            "None of the pictures had an image. If that happens with every video, look at how your app takes them. Copy-protected ones don't give any."
+        )
+    if nothing:
+        said["black pictures"] = (
+            "There is nothing to see in this picture, as with copy-protected video. people are those whom others found there."
+        )
+    elif img is not None and img.shape[1] < SMALL:
+        said[f"pictures under {SMALL} pixels wide"] = (
+            f"This picture is only {img.shape[1]} pixels wide. With {WIDE} it finds more people."
+        )
+    if img is not None and None in when(body):
+        said["pictures without at or length"] = (
+            "Send at and length too, both in seconds. Then whoever pauses there next sees these names at once."
+        )
+    return dict(hint=" ".join(said.values()), trouble=[w for w in said if w]) if said else {}
+
+
 def tell_cast(body, asker):
-    want, now, roles = wanted(body), body.get("now") is True, body.get("roles")
-    roles = (
-        {n: r[:80] for n, r in roles.items() if n in want["people"] and isinstance(r, str)}
-        if isinstance(roles, dict)
-        else {}
-    )
-    title = find(
-        hashlib.sha256(json.dumps([want, roles] if roles else want).encode()).hexdigest()[:32],
-        want,
-        now,
-        roles,
-        asker,
-    )
+    now = body.get("now") is True
+    title = title_for(body, now, asker)
     if now:
         title.who.wait(20)
     # the app has the main people of a film itself, so the others can come later
     else:
         title.listed.wait(max(0.1, title.start + 3 - time.time()) if title.main else 20)
-    spots, real = spots_of(title, number(body.get("length"), 60, 86400)), real_people(title, body)
+    spots, real = spots_of(title, when(body)[1]), real_people(title, body)
     return dict(
         title=title.key,
-        people=[
-            dict(name=p["name"], role=p["role"], photo=p["face"], **real.get(p["name"], {}))
-            for p in title.people
-        ],
+        people=[person(p, real) for p in title.people],
         spots=[s[:4] for s in spots],
         more=not title.whole.is_set(),
         tmdb=title.tmdb,
         voices=title.only_heard(),
+        **advice(title, body),
     )
 
 
@@ -841,17 +974,53 @@ def size_of(jpeg):
     return 0, 0
 
 
+# what else apps save pictures as
+KINDS = ((b"\x89PNG", "a PNG"), (b"RIFF", "a WebP"), (b"GIF8", "a GIF"), (b"BM", "a bitmap"))
+
+
 def picture(text):
     if not isinstance(text, str):
-        raise Wrong("no picture")
-    raw = base64.b64decode(text)
+        raise Wrong("no picture", "image has to be a JPEG as base64 text.")
+    # as a web page has it, and base64 for addresses
+    text = (text.partition(",")[2] if text.startswith("data:") else text).replace("-", "+").replace("_", "/")
+    try:
+        raw = base64.b64decode(text + "==")  # some leave the last = out, and too many don't matter
+    except ValueError:
+        raise Wrong("not a picture", "image isn't complete base64 text.") from None
+    if raw[:2] != b"\xff\xd8":
+        raise Wrong(
+            "not a JPEG",
+            "image is "
+            + next((name for start, name in KINDS if raw.startswith(start)), "something else")
+            + ". It has to be a JPEG as base64 text.",
+        )
     w, h = size_of(raw)
     if not (160 <= w <= 2560 and 90 <= h <= 1440 and w / 4 <= h <= w * 2):
-        raise Wrong("not a JPEG of a video")
+        raise Wrong(
+            "not a JPEG of a video",
+            (
+                f"This picture is {w} x {h}. 2560 x 1440 is the most, and {WIDE} wide is best."
+                if w and h
+                else "This JPEG is broken."
+            ),
+        )
     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
-        raise Wrong("broken picture")
+        raise Wrong("broken picture", "This JPEG is broken.")
     return img
+
+
+def empty(img):
+    """Whether there is nothing to see in a picture, except perhaps for some text or buttons: copy-protected video gives such pictures, most of them black."""
+    parts = (
+        cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (320, 180), interpolation=cv2.INTER_AREA)
+        .astype(np.float32)
+        .reshape(18, 10, 32, 10)
+        .swapaxes(1, 2)
+        .reshape(-1, 100)
+    )
+    # of 1,800 pictures from films and shows only those that really are black
+    return (parts.std(1) < 1).mean() > 0.85
 
 
 def remember(title, length, at, people, seen, asker):
@@ -871,24 +1040,287 @@ def remember(title, length, at, people, seen, asker):
         common.tell(title.shared, [length, at, seen, sure, maybe, full])
 
 
+def scene_of(title, at, length, asker, but=0):
+    """{name: second} of whoever was found around there before, the closest first, except whom this home said isn't there. but: not from the very same picture, when it is
+    being looked at now."""
+    if at is None:
+        return {}
+    near_by = sorted(
+        (s for s in spots_of(title, length) if but <= abs(s[1] - at) <= AROUND), key=lambda s: abs(s[1] - at)
+    )
+    out = {}
+    not_them = {
+        n for n, _, homes, s in title.wrong if asker in homes and s is not None and abs(s - at) <= 2 * AROUND
+    }
+    for s in near_by:
+        [out.setdefault(n, s[1]) for n in s[2] if n not in not_them]
+    return out
+
+
+def around(title, body, asker):
+    """What /look says without looking."""
+    title.who.wait(1 if "title" not in body and body.get("at") is not None else 8)
+    cast, real = {p["name"]: p for p in title.people}, real_people(title, body)
+    old = "title" in body
+    length = when(body)[1]
+    report = lambda n, s: {} if old else dict(report=claim(title, [n], None, s, length, asker))
+    return dict(
+        people=[
+            person(cast[n], real, sure=True, **report(n, s))
+            for n, s in scene_of(title, *when(body), asker).items()
+        ],
+        more=not title.whole.is_set(),
+        tmdb=title.tmdb,
+        voices=title.only_heard(),
+    )
+
+
+def faces_in(text, img):
+    """The faces in a picture and their numbers. The same picture often comes again, because its cast was still being learned or with two others, so they stay for two minutes."""
+    key, now = hashlib.sha256(text.encode()).digest(), time.time()
+    with read_lock:
+        while read and next(iter(read.values()))[0] < now - 120:
+            read.popitem(last=False)
+        if key in read:
+            return read[key][1]
+    with turn(person=True) as reader:
+        found = reader.everybody(img)
+    with read_lock:
+        read[key] = now, found, set()
+        read.move_to_end(key)
+        while len(read) > 300:
+            read.popitem(last=False)
+    return found
+
+
+def is_new(text, *whose):
+    """Whether this picture isn't counted yet for this title, app and home: it often comes more than once, see faces_in()."""
+    with read_lock:
+        counted = read.get(hashlib.sha256(text.encode()).digest(), (0, 0, set()))[2]
+        new = whose not in counted
+        counted.add(whose)
+        return new
+
+
+def pictures_of(body):
+    """([(second, picture as text)], the closest to the pause first, how many the app tried to take). One without image is one it couldn't take. image alone is the
+    paused one."""
+    at, sent = when(body)[0], body.get("pictures")
+    if not sent or "title" in body:
+        return ([(at, body["image"])], 1) if body.get("image") is not None else ([], 0)
+    if (
+        not isinstance(sent, list)
+        or len(sent) > 5
+        or not all(
+            isinstance(p, dict) and (p.get("at") is None or number(p["at"], 0, 86400) is not None)
+            for p in sent
+        )
+    ):
+        raise Wrong("pictures", 'pictures has to look like [{"at": 300, "image": "…"}], five at most.')
+    there = [(at if p.get("at") is None else p["at"], p["image"]) for p in sent if p.get("image") is not None]
+    return sorted(there, key=lambda p: abs(p[0] - at) if at is not None and p[0] is not None else 0), len(
+        sent
+    )
+
+
+def enough(title, at, length):
+    """Whether so many looked at this very moment already that nobody has to look again: the names come from the list, and the app doesn't even take a picture. Every
+    tenth time it does anyway, because all servers make the same mistakes and a newer version may find somebody they all missed. So it does for as long as we know
+    the title, if somebody said that a name around there is wrong. A new server on the shared list counts as one look, whatever it sends.
+    """
+    if any(s is not None and abs(s - at) <= AROUND for _, _, _, s in title.wrong):
+        return False
+    return (
+        any(s[3] >= ENOUGH and abs(s[1] - at) <= 0.5 for s in spots_of(title, length))
+        and random.random() >= AGAIN
+    )
+
+
+def what_next(title, body, said, tried):
+    """{pictures: [seconds], width: pixels, wait: seconds}: what the app does before it asks again, or nothing if it's done. tried: so many pictures it took or
+    couldn't take."""
+    at, length = when(body)
+    out = {}
+    if said["voices"] or said.get("empty") or title.whole.is_set() and not title.people:
+        return out
+    if not tried:
+        return out if at is None or enough(title, at, length) else dict(pictures=[at], width=WIDE)
+    # the rest of the scene, unless somebody looked there before
+    if tried == 1 and at is not None and length:
+        looked_at = [s[1] for s in spots_of(title, length)]
+        seconds = [
+            round(s, 1)
+            for s in (at - BESIDE, at + BESIDE)
+            if 0 <= s <= length - 1 and not any(abs(s - o) <= 1.5 for o in looked_at)
+        ]
+        if seconds:
+            out.update(pictures=seconds, width=WIDE)
+    # it is still learning their faces, the main people first. So the later, the less changes
+    age = time.time() - title.begun
+    if said["more"] and age < 60:
+        out["wait"] = max(2, round(age / 3))
+    return out
+
+
+def beside(title, others, length, asker):
+    """[(second, who is surely in it)] of the pictures from close by."""
+    out = []
+    for at, text, img in others:
+        found = faces_in(text, img)
+        if not found and empty(img):
+            continue
+        people = [
+            p
+            for p in faces.name(
+                found, title.known, title.said, img.shape[1], title.scenes, wrong=wrong_for(title, asker, at)
+            )
+            if p["name"] in {q["name"] for q in title.people}
+        ]
+        out.append((at, [p["name"] for p in people if p["sure"]]))
+        if title.shared and length:
+            remember(title, round(length), round(at, 2), people, len(found), asker)
+    return out
+
+
+def claim(title, names, numbers, at, length, asker, box=None):
+    """What an app sends back if that's not them. The same again if the same home asks the same again."""
+    token, now = (
+        hashlib.sha256(SALT + repr((title.key, names, at, length, asker, box)).encode()).hexdigest()[:24],
+        time.time(),
+    )
+    with read_lock:
+        claims[token] = title.key, names, numbers, at, length, now
+        claims.move_to_end(token)
+        while len(claims) > 10000 or next(iter(claims.values()))[5] < now - 3600:
+            claims.popitem(last=False)
+    return token
+
+
+def take_back(title, token, asker):
+    """Somebody says that's not them. For that home the face isn't called that again as long as we know the title, and as soon as a second home says so, it counts for all
+    others too: then the name leaves the list around there, however many looks agreed on it, because every server makes the same mistake with the same face.
+    """
+    with read_lock:
+        said = claims.pop(token, None) if isinstance(token, str) else None
+    if not said or said[0] != title.key:
+        return
+    _, names, numbers, at, length, _ = said
+    # without a face, for a name from the list, only the place counts
+    alike = lambda v, s: (
+        faces.same_face([v], [numbers])
+        if v is not None and numbers is not None
+        else v is numbers and None not in (s, at) and abs(s - at) <= AROUND
+    )
+    for name in names:
+        with title.pen:
+            there = next((w for w in title.wrong if w[0] == name and alike(w[1], w[3])), None)
+            if there:
+                there[2].add(asker)
+            elif len(title.wrong) < 500:
+                there = name, numbers, {asker}, at
+                title.wrong.append(there)
+        print(f"reported: a wrong name, by {len(there[2]) if there else 0} homes", flush=True)
+        if there and len(there[2]) > 1 and title.shared and at is not None and length:
+            for l, s, seen, left in store.spots.strike(title.shared, round(length), at, name, AROUND):
+                common.tell(title.shared, [l, s, max(seen, 1), left, [], True])
+
+
+def wrong_for(title, asker, at):
+    """[(name, numbers)]: which faces in a picture from this second aren't called that, see faces.name(). Of a name from the list nobody knows the face, so there nobody is
+    called that for a few seconds."""
+    return [
+        (n, v)
+        for n, v, homes, s in title.wrong
+        if (asker in homes or len(homes) > 1)
+        and (v is not None or None not in (s, at) and abs(s - at) <= AROUND)
+    ]
+
+
+def told(title, body, said):
+    """The answer. For the new way with cards and with what the app does next."""
+    if "title" in body:
+        return said
+    at, length = when(body)
+    source = "tmdb" if title.tmdb else "tv" if title.two() else "film"
+    after = what_next(title, body, said, pictures_of(body)[1])
+    return {
+        **cards.of(
+            said,
+            body.get("language"),
+            source,
+            title.whole.is_set() and not title.people,
+            bool(after),
+            bool(at and length and at >= cards.END * length),
+        ),
+        **(dict(next=after) if after else {}),
+        **said,
+    }
+
+
 def tell_who(body, asker):
     t = time.time()
-    key, soon = body.get("title"), body.get("soon") is True
+    key, old, (shots, tried) = body.get("title"), "title" in body, pictures_of(body)
+    shown, soon = bool(shots), not old or body.get("soon") is True
     title = find(key) if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{32}", key) else None
-    if not title:
-        return dict(error="unknown title"), 404
+    if not title and old and not body.get("ids"):
+        return (
+            dict(
+                error="unknown title",
+                hint="Send ids instead of title, then this can't happen. Or ask /cast again.",
+            ),
+            404,
+        )
+    title = title or title_for(body, shown, asker)
+    marked = not old or body.get("maybe") is True
+    if body.get("report"):
+        title.who.wait(8)
+        take_back(title, body["report"], asker)
+    if not shown:
+        return told(
+            title,
+            body,
+            {
+                **around(title, body, asker),
+                **(dict(empty=True) if tried else {}),
+                **advice(title, body, missing=tried > 0),
+            },
+        )
     # the cast photos can already be on their way while we look
-    img = picture(body.get("image"))
+    (second, text), *others = shots
+    img, others = picture(text), [(s, x, picture(x)) for s, x in others]
     title.begin()
     hurry.append(1)
+    (at, length), doubts, close = when(body), [], {}
     try:
-        with turn(person=True) as reader:
-            found = reader.everybody(img)
+        found = faces_in(text, img)
+        # says nothing about who is there
+        if not found and empty(img):
+            return told(
+                title,
+                body,
+                {
+                    **around(title, body, asker),
+                    "faces": 0,
+                    "known": len(title.known),
+                    "empty": True,
+                    "counts": (text, title.key),
+                    **advice(title, body, img, True),
+                },
+            )
         # the subtitles help to tell people apart
         spent = time.time() - t
         title.heard.wait(max(0, title.start + 2.5 - time.time()) if title.main else 12)
         while True:  # the first look at a title in two days: its cast photos may still be on their way
-            people = faces.name(found, title.known, title.said, img.shape[1], title.scenes)
+            doubts = []
+            people = faces.name(
+                found,
+                title.known,
+                title.said,
+                img.shape[1],
+                title.scenes,
+                doubts,
+                wrong_for(title, asker, second),
+            )
             late = time.time() - t
             if (
                 sum(p["sure"] for p in people) == len(found)
@@ -899,6 +1331,17 @@ def tell_who(body, asker):
             ):
                 break
             title.ready.wait(0.1)
+        if not old:
+            for s, names in beside(title, others, length, asker):
+                [close.setdefault(n, s) for n in names]
+            close = {
+                **close,
+                **{
+                    n: s
+                    for n, s in scene_of(title, at if second is None else second, length, asker, 1).items()
+                    if n not in close
+                },
+            }
     finally:
         hurry.pop()
     # too much going on to say that we don't know them
@@ -908,12 +1351,10 @@ def tell_who(body, asker):
     h, w = img.shape[:2]
     real = real_people(title, body)
     people = [
-        dict(
-            p,
-            role=cast[p["name"]]["role"],
-            photo=cast[p["name"]]["face"],
-            box=[round(1000 * v / d) for v, d in zip(p["box"], (w, h, w, h))],
-            **real.get(p["name"], {}),
+        person(
+            cast[p["name"]],
+            real,
+            **{**p, "box": [round(1000 * v / d) for v, d in zip(p["box"], (w, h, w, h))]},
         )
         for p in people
         if p["name"] in cast
@@ -922,16 +1363,74 @@ def tell_who(body, asker):
         f"look: {len(found)} faces, {len(people)} names, {img.shape[1]} wide, {spent:.2f} s, {time.time()-t:.2f} s in all",
         flush=True,
     )
-    at, length = number(body.get("at"), 0, 86400), number(body.get("length"), 60, 86400)
-    if title.shared and at is not None and length:
-        remember(title, round(length), round(at, 2), people, len(found), asker)
-    return dict(
+    if title.shared and second is not None and length:
+        remember(title, round(length), round(second, 2), people, len(found), asker)
+    # with a title as before 1.3, when apps decided that themselves
+    more = not title.ready.is_set() and (old or sum(p["sure"] for p in people) < len(found))
+    said = dict(
         people=people,
         faces=len(found),
         known=len(title.known),
-        more=not title.ready.is_set(),
+        more=more,
+        tmdb=title.tmdb,
         voices=title.only_heard(),
+        counts=(text, title.key),
+        **advice(title, body, img),
     )
+    if not marked:
+        return said
+    whole = lambda box: [round(1000 * v / d) for v, d in zip(box, (w, h, w, h))]
+    maybe = []
+    number_of = {tuple(whole([float(v) for v in f[:4]])): v for f, v in found}
+    report = lambda names, box: (
+        claim(title, names, number_of[tuple(box)], second, length, asker, box)
+        if tuple(box) in number_of
+        else ""
+    )
+    for p in people:
+        p["report"] = report([p["name"]], p["box"])
+    for box, options in doubts:
+        options = [(n, c) for n, c in options if n in cast]
+        # whom it looks like most is surely there a moment before or after, so that's them
+        if options and options[0][0] in close:
+            n, c = options[0]
+            people[:] = [p for p in people if p["name"] != n]
+            people.insert(
+                sum(p["sure"] for p in people),
+                person(
+                    cast[n],
+                    real,
+                    chance=c,
+                    sure=True,
+                    size=int(box[2]),
+                    box=whole(box),
+                    report=report([n], whole(box)),
+                ),
+            )
+        elif options:
+            part = doubt.cut_out(img, box)
+            maybe.append(
+                dict(
+                    photo=album.add(doubt.faded(part)),
+                    face=album.add(part),
+                    box=whole(box),
+                    report=report([n for n, _ in options], whole(box)),
+                    options=[person(cast[n], real, chance=c) for n, c in options],
+                )
+            )
+    if maybe:
+        said["maybe"] = maybe
+    if old:
+        return said
+    there = {p["name"] for p in people if p["sure"]}
+    also = [
+        person(cast[n], real, at=s, report=claim(title, [n], None, s, length, asker))
+        for n, s in close.items()
+        if n in cast and n not in there
+    ]
+    if also:
+        said["around"] = also
+    return told(title, body, said)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -954,6 +1453,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(raw)
         except OSError:
             pass  # the TV didn't wait
+
+    def refuse(self, code, error, hint, what=""):
+        """What was wrong, and what to do about it. Whoever is still sending when we hang up never gets to read that, so the rest comes in first. what: how
+        uses.py calls it, if not like the error."""
+        if self.app and self.command == "POST":
+            uses.trouble(self.app, "refused: " + (what or error).removeprefix("wrong question: "))
+        try:
+            left = (
+                min(int(self.headers.get("Content-Length") or 0), 10 * MOST) if self.command == "POST" else 0
+            )
+            while left > 0 and (part := self.rfile.read(min(left, 65536))):
+                left -= len(part)
+        except (OSError, ValueError):
+            pass
+        self.answer(dict(error=error, hint=hint), code)
 
     def home(self):
         """Where somebody asks from. It only tells homes apart: nothing of it is written down."""
@@ -984,27 +1498,41 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 self.send_header("Access-Control-Allow-" + name, value)
             self.send_header("Access-Control-Max-Age", "86400")
+        # its browser won't even ask
+        elif self.headers.get("Origin") and (
+            app := KEYS.get(re.sub("^/(api/)?", "", self.path).partition("/")[0])
+        ):
+            uses.count(app, self.home())
+            uses.trouble(app, "refused: " + PAGE)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def inside(self):
-        """The path without /api, which may be left out, and without the key, or None without a right one. This machine itself may always ask how we are."""
+        """The path without /api, which may be left out, and without the key. None without a right one: then that is answered. This machine itself may always
+        ask how we are."""
         path = self.path[4:] if self.path.startswith("/api/") else self.path
         self.app = ""
         if not KEYS or path == "/health" and self.client_address[0] == "127.0.0.1":
             return path
         if not WRONG.ok(self.home(), 0):
-            return None
+            return self.refuse(429, "too often", "Too many wrong keys from here. Wait a minute.")
         key, _, rest = path[1:].partition("/")
         self.app = KEYS.get(key, "")
-        if not self.app:
-            WRONG.ok(self.home())
-        return "/" + rest if self.app else None
+        if self.app:
+            return "/" + rest
+        WRONG.ok(self.home())
+        self.refuse(
+            403,
+            "wrong key",
+            "The address has to be /api/KEY/look, with one of the keys this server has in KEY.",
+        )
 
     def do_GET(self):
         patience.done(self.connection)
         path = self.inside()
-        if path == "/health":
+        if path and path.startswith("/look?face="):
+            self.show(album.get(path[11:]))
+        elif path == "/health":
             self.answer(
                 dict(
                     ok=True,
@@ -1019,18 +1547,47 @@ class Handler(BaseHTTPRequestHandler):
                     ),
                 )
             )
-        else:
-            self.answer(dict(error="unknown"), 404)
+        elif path in ("/look", "/cast"):
+            self.refuse(405, "only POST", "Ask this with POST and JSON.")
+        elif path is not None:
+            self.lost()
+
+    def show(self, raw):
+        """The cut-out of a face it wasn't sure about, see doubt.py."""
+        if not raw:
+            return self.answer(dict(error="gone", hint="Such a picture is only there for ten minutes."), 404)
+        try:
+            self.send_response(200)
+            self.welcome()
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "private, max-age=600")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(raw)
+        except OSError:
+            pass
+
+    def lost(self):
+        self.refuse(
+            404,
+            "unknown",
+            "There is POST /look, POST /cast and GET /health."
+            + ("" if KEYS else " This server has no KEY, so none belongs into the address."),
+        )
 
     def do_HEAD(self):
         self.do_GET()
 
     def do_POST(self):
-        tell = {"/cast": tell_cast, "/look": tell_who}.get(self.inside())
+        path = self.inside()
+        tell = {"/cast": tell_cast, "/look": tell_who}.get(path)
         if not tell:
-            return self.answer(dict(error="unknown"), 404)
+            return path is not None and self.lost()
         if not PER_HOME.ok(self.home()):
-            return self.answer(dict(error="too often"), 429)
+            return self.refuse(
+                429, "too often", f"One home may ask {PER_HOME.most} times a minute. Wait a few seconds."
+            )
         if self.app:
             uses.count(self.app, self.home())
         try:
@@ -1038,31 +1595,54 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             n = 0
         if not 0 < n <= MOST:
-            return self.answer(dict(error="wrong question: size"), 400)
+            return self.refuse(
+                400,
+                "wrong question: size",
+                f"This has to be JSON with its Content-Length, at most {MOST // 1_000_000} MB. A JPEG {WIDE} pixels wide has about 80 to 160 KB with quality 80.",
+            )
         # browsers send that, apps don't
         if self.headers.get("Origin") and self.headers["Origin"] not in WEB_APPS:
-            return self.answer(dict(error="this web page may not ask, see WEB_APPS"), 403)
+            return self.refuse(
+                403,
+                "this web page may not ask, see WEB_APPS",
+                "The server only lets in web pages whose address is in its WEB_APPS.",
+                PAGE,
+            )
         try:
             raw = self.rfile.read(n)
         except OSError:
             return
         patience.done(self.connection)
+        busy = dict(
+            error="busy", hint="Too many people at once. Ask again in a moment, or ask your second server."
+        )
         if not room.acquire(blocking=False):
-            return self.answer(dict(error="busy"), 503)
+            return self.answer(busy, 503)
         try:
-            body = json.loads(raw)
+            try:
+                body = json.loads(raw)
+            except (ValueError, RecursionError) as e:
+                raise Wrong(type(e).__name__, "This isn't JSON.") from None
             if not isinstance(body, dict):
-                raise Wrong("not an object")
+                raise Wrong(
+                    "not an object",
+                    'The question has to look like {"ids": {"Imdb": "tt0120737"}, "at": 300, "length": 10700}.',
+                )
             said = tell(body, self.home())
-            if self.app and tell is tell_who and isinstance(said, dict) and not said["more"]:
-                uses.looked(self.app, any(p["sure"] for p in said["people"]))
+            if isinstance(said, dict):
+                # counts: which picture that was
+                trouble, counts = said.pop("trouble", []), said.pop("counts", None)
+                if self.app and not said["more"] and (not counts or is_new(*counts, self.app, self.home())):
+                    uses.trouble(self.app, *trouble)
+                    "faces" in said and uses.looked(
+                        self.app, any(p["sure"] and "box" in p for p in said["people"])
+                    )
             self.answer(*(said if isinstance(said, tuple) else (said,)))
-        except (Wrong, ValueError, RecursionError) as e:
-            self.answer(
-                dict(error="wrong question: " + (str(e) if isinstance(e, Wrong) else type(e).__name__)), 400
-            )
+        except Wrong as e:
+            self.app and uses.trouble(self.app, f"refused: {e}")
+            self.answer(dict(error=f"wrong question: {e}", hint=e.hint), 400)
         except Busy:
-            self.answer(dict(error="busy"), 503)
+            self.answer(busy, 503)
         except Exception as e:
             print("failed:", type(e).__name__, flush=True)
             self.answer(dict(error=type(e).__name__), 500)

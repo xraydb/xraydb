@@ -4,13 +4,15 @@ Pause a film or show and see which actors are in the picture, and whom they play
 
 ![A paused scene in a café. Both faces have a frame, and two cards say who the actors are and whom they play.](docs/scene.png)
 
-This is the server. You host it, your app sends it one small picture, and it answers with the names, the roles, a photo of everybody and where each face is. How that looks in your app is up to you.
+This is the server. You host it, your app sends it a small picture, and it answers who's in it: a photo, the name and the role of everybody.
+
+**The design is all yours.** The answer is only text and the addresses of pictures, and your app shows them its own way. When X-Ray learns something new, it comes in the same answer, so your app needs no update.
 
 All servers also share what they find. If somebody anywhere already paused at that scene, your app can show the names at once.
 
 In true stories it can also tell your app who the real people were. You decide whether your app shows them.
 
-**[Start the server](#start-the-server) · [Build it into your app](#build-it-into-your-app) · [Names at once](#names-at-once) · [True stories](#true-stories) · [A second server as a fallback](#a-second-server-as-a-fallback) · [For an app with many users](#for-an-app-with-many-users) · [The shared list](#the-shared-list) · [Settings](#settings) · [Privacy](#privacy) · [Rules](#rules)**
+**[Start the server](#start-the-server) · [Build it into your app](#build-it-into-your-app) · [True stories](#true-stories) · [For an app with many users](#for-an-app-with-many-users) · [The shared list](#the-shared-list) · [Settings](#settings) · [Privacy](#privacy) · [Rules](#rules)**
 
 ## Start the server
 
@@ -34,99 +36,167 @@ volumes:
 ```
 
 3. Open `http://192.168.1.20:8791/api/health` with the address of your own server. If it says `"ok": true`, `http://192.168.1.20:8791/api` is the address for your app.
+4. Try it with a screenshot of any film. Put the film's own IMDb number in, and your server's address:
+
+```sh
+(printf '{"ids": {"Imdb": "tt0120737"}, "image": "'; base64 < scene.jpg; printf '"}') |
+  curl -d @- http://192.168.1.20:8791/api/look
+```
 
 If you'd rather build it yourself, clone this repository and use `build: .` instead of `image:`.
 
+**Updates:** `docker compose pull && docker compose up -d` gets the newest version. To do that by itself every night, type `crontab -e` and add this line, with your own folder:
+
+```sh
+0 5 * * * cd /home/me/xray && docker compose pull -q && docker compose up -d
+```
+
 ## Build it into your app
 
-Two requests to your server's address, both `POST` with JSON:
-
-- `/cast` when a video starts, or when somebody pauses: who plays in it
-- `/look` with a small picture of the paused video: who's in it
-
-### Who plays in it
-
-Send the numbers your media server has for the title. Jellyfin calls them `ProviderIds`, and you can pass those on as they are. One is enough.
-
-```jsonc
-// POST /cast
-{ "ids": { "Imdb": "tt0120737" }, "length": 10700 }
-```
-
-For an episode, send the numbers of the show, with season and episode:
-
-```json
-{ "ids": { "Tvdb": "75760" }, "season": 1, "episode": 2, "length": 1320 }
-```
-
-The answer:
+There's one request, `POST /look` to your server's address. It says what's playing and at which second:
 
 ```jsonc
 {
-  "title": "9f2c41d08be7a6f35c1e0b7d2a94c6e8",
-  "people": [{ "name": "Josh Radnor", "role": "Ted Mosby", "photo": "https://…" }],
-  "spots": [[1320, 300.0, ["Josh Radnor"], 2]],
-  "more": false
+  "ids": { "Tvdb": "75760" }, "season": 1, "episode": 2,
+  "length": 1320,                    // how long the video is, in seconds
+  "at": 300.0,                       // where it's paused
+  "pictures": [                      // none at first
+    { "at": 300.0, "image": "/9j/4AAQSkZJRgABAQ…" }
+  ],
+  "language": "en"
 }
 ```
+
+The answer says what there is to show, and what your app does next:
+
+```jsonc
+{
+  "heading": "In this scene",
+  "cards": [
+    {
+      "picture": "https://…", "name": "Josh Radnor", "line": "Ted Mosby", "ids": { "Tmdb": "144009" }, "box": [652, 151, 57, 146],
+      "buttons": [{ "name": "That's not them", "send": { "report": "5f0c…" } }]
+    }
+  ],
+  "credit": "Cast: TMDB, TVmaze",
+  "next": { "pictures": [296.0, 304.0], "width": 1600, "wait": 2 }
+}
+```
+
+### What your app does
+
+1. **The video starts:** send the request without `at` and `pictures`. The server gets ready then.
+2. **Somebody pauses, or opens X-Ray:** send it with `at` and show the answer. If somebody paused around there before, you have the names already.
+3. **As long as the answer has `next`,** do what it says and ask again: wait so many seconds, and add the `pictures` from those seconds of the video, so many pixels wide. Each answer replaces the cards from before. No `next` means it's done. Also stop when the video plays on.
+
+That's why your app needs no rules of its own and no updates when they change. The first `next` asks for the paused picture, the second one mostly for two from a few seconds before and after, because whoever looks away now faces the camera then. And if four others looked at the same moment before, your app mostly doesn't even take a picture: the names come from the list, and there's no `next`.
+
+This is all of it, in JavaScript. `picture` and `draw` are yours: one gives a JPEG of the video at that second, so many pixels wide, as base64 text. The other shows the answer.
+
+```js
+// Your server, and a second one if you want: it's asked if the first one doesn't answer or is busy
+const servers = ["http://192.168.1.20:8791/api"];
+
+async function look(question) {
+  for (const server of servers) {
+    try {
+      const answer = await fetch(server + "/look", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(question),
+        signal: AbortSignal.timeout(20000),
+      });
+      const told = await answer.json();
+      if (told.hint) console.log(told.hint); // for you, not for your users
+      if (answer.ok) return { ...told, server };
+    } catch {
+      // it doesn't answer: the next one
+    }
+  }
+}
+
+// The video starts
+const video = { ids: { Tvdb: "75760" }, season: 1, episode: 2, length: 1320, language: "en" };
+look(video);
+
+// Somebody pauses. If they press a button on a card: the same again, with what the button has in send
+async function show(at, pictures = [], send = {}) {
+  for (let i = 0; i < 20; i++) {
+    const told = await look({ ...video, at, pictures, ...send });
+    if (!told) return;
+    draw(told);
+    if (!told.next) return;
+    await new Promise(done => setTimeout(done, 1000 * (told.next.wait ?? 0)));
+    for (const second of told.next.pictures ?? []) {
+      pictures.push({ at: second, image: await picture(second, told.next.width) });
+    }
+  }
+}
+```
+
+It needs version 1.3 of the server or a newer one. `/health` says which one it is.
+
+### What to show, in your own design
+
+A row, a list or a whole page, round or square photos, your own fonts and colours: that's up to you. The answer only has the content, in the language you asked for. `heading` belongs above the cards and `credit` in a small line below. If there are no cards, `heading` is a sentence for the viewer.
+
+| On a card | What it is |
+| --- | --- |
+| `picture` | If it starts with `/`, it's on your server: put its address in front. Can be empty. |
+| `name`, `line` | The actor and the role |
+| `note` | Small print that belongs next to the picture, such as who took it |
+| `small` | A second picture, for the corner |
+| `open` | What pressing the card shows: a `heading`, a `picture` and more `cards`. Without it, `ids` can lead to that actor's page in your app: it has their number at TMDB. |
+| `buttons` | Put them into a menu, or below the opened card. If somebody presses one, send the same request again with what's in `send`, and show the new cards. |
+| `box` | Where the face is: left, top, width and height, in thousandths of the picture |
+| `page` | A web page about them |
+
+Only `picture` and `name` are always there. Ignore what you don't know, because that's how new things come later.
+
+X-Ray isn't always sure, for example when somebody turns away. Then the card has the face from the scene with a "?" on it, and `open` has that face and the photos of whoever it could be. Show them side by side and big: people compare faces, they don't know every name. If you'd rather draw the "?" yourself, `maybe` below has the face without it.
+
+### What to send
 
 | You send | What it is |
 | --- | --- |
-| `ids` | `Imdb`, `Tvdb` or `Tmdb` |
-| `season`, `episode` | Only for shows |
+| `ids` | The title's number at `Imdb`, `Tvdb` or `Tmdb`. One is enough. Jellyfin calls them `ProviderIds`, and you can pass those on as they are. |
+| `season`, `episode` | Only for shows, with the numbers of the show in `ids`. In Jellyfin the show is the item in `SeriesId`. If you only have the numbers of the episode itself, its IMDb number is enough, as long as the server has a `TMDB_KEY`. |
 | `length` | How long the video is, in seconds. Another cut has other times, so you only get what fits. |
+| `at` | The second where it's paused, as exact as you can: that's how it gets onto the list |
+| `pictures` | The pictures you have so far, each with the second it really shows. If your player can't take one, send only its `at`, so the server knows. |
+| `language` | `en`, `de`, `es`, `fr`, `it`, `pt` or `hi` |
+| `real` | `true` if your app shows the real people, see [True stories](#true-stories) |
 | `people` | Films only, if your app knows them: the names of the main actors. The first answer in a film nobody watched yet is quicker then. |
-| `now` | `true` if somebody is waiting for the names |
-| `real`, `language` | Only if your app shows the real people, see [True stories](#true-stories) |
+
+If something could be better, such as a small picture, the answer has a `hint`. It's for you, not for your users.
+
+### If you'd rather make everything yourself
+
+The same answer also has the raw data. An app that uses it has to be updated for new things.
 
 | You get | What it is |
 | --- | --- |
-| `title` | Goes with every picture of this video |
-| `people` | The whole cast. `photo` can be empty. |
-| `spots` | Where somebody paused before: length of the video, second, names, and how many servers looked |
-| `more` | `true` while it is still finding out who else plays in it. Ask again a few seconds later. |
+| `people` | Who's in the paused picture, with `name`, `role`, `photo`, `ids`, `box` and `report`. `sure` is `false` if it's only a maybe. Before there is a picture: whom others found there, up to 5 seconds away. |
+| `maybe` | Faces it isn't sure about: `photo` with the "?" on it, `face` without it, `box`, `report`, and `options`, the people it could be |
+| `around` | Others in the same scene, with the second they were found at |
+| `faces` | How many faces there are. If that's more than the names, somebody isn't in the cast or can't be seen well. |
+| `empty` | `true` if there's nothing to see in the picture, as with copy-protected video, or if you couldn't take one. Then `people` are those others found there. |
+| `more` | `true` if somebody has no name yet and it's still learning the faces of the cast |
 | `tmdb` | `true` if some of it is from TMDB. Then your app has to say so, see [Rules](#rules). |
 | `voices` | `true` for cartoons: nobody to see |
 
-### Who's in the picture
-
-```jsonc
-// POST /look
-{
-  "title": "9f2c41d08be7a6f35c1e0b7d2a94c6e8",
-  "image": "/9j/4AAQSkZJRgABAQ…",
-  "at": 300.0,
-  "length": 1320
-}
-```
-
-`image` is a JPEG as base64 text. `at` is the second it shows, as exact as you can: that's how it gets onto the list. The answer:
-
-```jsonc
-{
-  "people": [
-    {
-      "name": "Josh Radnor", "role": "Ted Mosby", "photo": "https://…",
-      "sure": true, "chance": 1.0, "box": [652, 151, 57, 146]
-    }
-  ],
-  "faces": 2,
-  "more": false
-}
-```
-
-| You get | What it is |
-| --- | --- |
-| `sure` | `false` means maybe. Say so in your app, or leave that person out. |
-| `box` | Where the face is: left, top, width and height, in thousandths of the picture |
-| `faces` | How many faces there are. If that's more than the names, somebody isn't in the cast or can't be seen well. |
-| `more` | `true` while it is still learning the faces of this cast. Send the same picture again after two seconds. |
+If somebody says that's not them, send the same request again with their `report`. For that home, X-Ray doesn't give that face this name any more. If a second home says so, it counts for everybody.
 
 ### Taking the picture
 
-1600 pixels wide is best, about 80 to 160 KB. With 640 it misses more people, because small faces get too small. More than 1600 doesn't find anybody else, and the answer takes just as long with every size. Take the video itself, without your buttons over it.
+The server says how wide it should be. That's 1600 pixels now, and as a JPEG of quality 80 it has about 80 to 160 KB. With 640 it misses more people, because small faces get too small. More than 1600 doesn't find anybody else, and the answer takes just as long with every size. Take the video itself, without your buttons over it.
 
-One picture only shows who faces the camera right then. So send two more, from 4 seconds before and 4 seconds after, each with its own `at`, and add the people from them. In 174 pauses in 16 films and shows, the paused picture alone named 39 % of the people in the scene, and all three together 76 %. In mpv a second, invisible player can take these pictures, so the video on the screen doesn't move.
+The two from a few seconds before and after are worth it: in 174 pauses in 16 films and shows, the paused picture alone named 39 % of the people in the scene, and all three together 76 %. The video on the screen shouldn't move for them:
+
+- **ExoPlayer, Media3:** [`FrameExtractor`](https://developer.android.com/media/media3/inspector/extract-frames) gives a `Bitmap` of any second, and `presentationTimeMs` is the second it's really from. That one belongs into `at`.
+- **mpv:** a second, invisible player can take them.
+
+This is how players give the paused picture:
 
 | Player | How |
 | --- | --- |
@@ -134,70 +204,51 @@ One picture only shows who faces the camera right then. So send two more, from 4
 | mpv | The command `screenshot-raw video` |
 | VLC | `libvlc_video_take_snapshot` |
 | AVPlayer | `AVPlayerItemVideoOutput.copyPixelBuffer` |
-| In a browser | Draw the `<video>` onto a canvas, then `toDataURL("image/jpeg")` without the part up to the comma |
-
-Copy-protected video gives black pictures. There you can still show what others found.
-
-### Errors
-
-| Answer | What to do |
-| --- | --- |
-| `400` | Something in the request is wrong. `error` says what. |
-| `403` | A web page asked that isn't in `WEB_APPS`. |
-| `404` | The server doesn't know this `title` any more. Ask `/cast` again. |
-| `429` | Too often from one home. Wait a few seconds. |
-| `503` | Too many people at once. Try again in a moment. |
+| In a browser | Draw the `<video>` onto a canvas, then `toDataURL("image/jpeg")` |
 
 The first picture of a title nobody watched yet can take a few seconds, because the server has to learn its faces. After that it's a fraction of a second.
 
-## Names at once
+### Errors
 
-If somebody paused around the same second before, you don't have to wait. Show the names from `spots` right away, send your picture anyway, and correct what you show when the answer comes. That answer also corrects the list for the next person.
+`error` says what's wrong, and `hint` what to do about it.
 
-```js
-const server = "http://192.168.1.20:8791/api";
+| Answer | What it means |
+| --- | --- |
+| `400` | Something in the request is wrong |
+| `403` | The key in the address is wrong, or a web page asked that isn't in `WEB_APPS`. A browser calls that a CORS error. |
+| `404` | There's nothing at this address |
+| `429` | Too often from one home. Wait a few seconds. |
+| `503` | Too many people at once. Try again in a moment, or ask your second server. |
 
-async function ask(path, body) {
-  const answer = await fetch(server + path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const told = await answer.json();
-  if (!answer.ok) throw new Error(told.error);
-  return told;
-}
+### The whole cast
 
-// When the video starts
-const length = 1320;
-const cast = await ask("/cast", {
-  ids: { Tvdb: "75760" }, season: 1, episode: 2, length,
-});
+For everybody who plays in a title, and all places where somebody was found, ask `POST /cast` with the same `ids`, `season`, `episode` and `length`:
 
-// When somebody pauses
-async function paused(second, jpeg) {
-  const near = cast.spots
-    .filter(([, at]) => Math.abs(at - second) <= 5)
-    .sort((a, b) => Math.abs(a[1] - second) - Math.abs(b[1] - second));
-  const names = new Set(near.flatMap(([, , names]) => names));
-  if (names.size) show(cast.people.filter(p => names.has(p.name)));
-
-  const { people } = await ask("/look", {
-    title: cast.title, image: jpeg, at: second, length,
-  });
-  show(people);
+```jsonc
+{
+  "title": "9f2c41d08be7a6f35c1e0b7d2a94c6e8",
+  "people": [{ "name": "Josh Radnor", "role": "Ted Mosby", "photo": "https://…", "ids": { "Tmdb": "144009" } }],
+  "spots": [[1320, 300.0, ["Josh Radnor"], 2]],
+  "more": false,
+  "tmdb": true
 }
 ```
 
+| You get | What it is |
+| --- | --- |
+| `spots` | Length of the video, second, names, and how many servers looked |
+| `more` | `true` while it is still finding out who else plays in it. Ask again a few seconds later. |
+| `title` | Before version 1.3, `/look` needed this instead of `ids`. That still works. If the server doesn't know it any more, it answers `404`, and you ask `/cast` again. |
+
 ## True stories
 
-The captain in *Titanic* was a real person, and so was Molly Brown. If your app wants to show who they were, add this to both requests:
+The captain in *Titanic* was a real person, and so was Molly Brown. If your app wants to show who they were, add this to the request:
 
 ```json
 { "real": true, "language": "en" }
 ```
 
-Without it nothing changes, so every app decides for itself. With it, whoever plays somebody who lived has one more field in `people`:
+Without it nothing changes, so every app decides for itself. With it, the card of whoever plays somebody who lived has their photo as `small`, and opens with both of them side by side. How it ended is only on it when the film is nearly over. The raw data has one more field in `people`:
 
 ```jsonc
 {
@@ -226,68 +277,21 @@ Without it nothing changes, so every app decides for itself. With it, whoever pl
 - For a few sentences about somebody, replace `/wiki/` in `page` with `/api/rest_v1/page/summary/` and take `extract` from the answer. It tells their whole life, so that's also something for the end.
 - Load three of these photos at a time, with your app's name as the `User-Agent`. Wikimedia refuses more at once, and it refuses the standard name that okhttp and Java send.
 
-## A second server as a fallback
-
-Your app can know two servers. If the first one doesn't answer or is busy, it asks the second. A `title` only means something to the server that gave it, so after a switch it's always `/cast` first:
-
-```js
-const servers = [
-  "https://xray.example.com/api/KEY",
-  "https://xray-backup.example.com/api/KEY",
-];
-
-async function ask(server, path, body) {
-  const answer = await fetch(server + path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20000),
-  });
-  if (answer.status >= 500) throw new Error("gone or busy");
-  return { status: answer.status, ...(await answer.json()) };
-}
-
-// What /cast said, for each server and title
-const casts = new Map();
-async function castFrom(server, about) {
-  const key = server + JSON.stringify(about);
-  if (!casts.has(key)) casts.set(key, await ask(server, "/cast", about));
-  return casts.get(key);
-}
-
-// about: what /cast needs. picture: { image, at, length }
-async function look(about, picture) {
-  for (const server of servers) {
-    try {
-      for (let again = 0; again < 2; again++) {
-        const { title } = await castFrom(server, about);
-        const told = await ask(server, "/look", { title, ...picture });
-        if (told.status !== 404) return told;
-        casts.clear(); // it has forgotten the title, so once more
-      }
-    } catch {
-      // gone or busy: the next one
-    }
-  }
-  return null;
-}
-```
-
 ## For an app with many users
 
 You can run one server for everybody who uses your app. It has to be reachable from outside then:
 
 1. Put it behind https with a proxy such as Caddy, nginx or Traefik.
-2. Set `KEY`. The address for your app is `https://xray.example.com/api/KEY` then, and without the key nobody gets an answer. If several apps use your server, give each its own: `KEY: "My Player: key-one, Other App: key-two"`. Open `/health` with the first key to see how many homes, pictures and finds came from each app. With another key you only see that app's own numbers.
-3. Set `PROXY_HEADER` to the header in which your proxy says who is asking, usually `X-Forwarded-For`. Each home may ask 30 times a minute.
+2. Set `KEY`. The address for your app is `https://xray.example.com/api/KEY` then, and without the key nobody gets an answer. If several apps use your server, give each its own: `KEY: "My Player: key-one, Other App: key-two"`. Open `/health` with the first key to see how many homes, pictures and finds came from each app, and under `trouble` what went wrong there in the last seven days, such as black or small pictures. With another key you only see that app's own numbers.
+3. Set `PROXY_HEADER` to the header in which your proxy says who is asking, usually `X-Forwarded-For`. Each home may ask 60 times a minute. One pause takes about three requests, and up to ten in a title nobody watched yet.
 4. Make sure nobody gets around the proxy: write `ports: ["127.0.0.1:8791:8791"]` if it runs on the same machine.
 
 | Server | People watching at the same time |
 | --- | --- |
-| 2 ARM cores, 1.5 GB of memory (`READERS: "1"`, `THREADS: "2"`) | about 1,400 |
-| 16 cores, 4 GB of memory (`READERS: "4"`, `THREADS: "4"`) | about 5,000 |
+| 2 ARM cores, 1.5 GB of memory (`READERS: "1"`, `THREADS: "2"`) | about 900 |
+| 16 cores, 4 GB of memory (`READERS: "4"`, `THREADS: "4"`) | about 3,300 |
 
-That's worked out from how many pictures they can look at, with 6 pauses an hour and 2 pictures for each.
+That's worked out from how many pictures they can look at, with 6 pauses an hour and 3 pictures for each.
 
 It's also nice if people can type in the address of their own server. Then their pictures stay in their house.
 
@@ -301,7 +305,7 @@ With `SHARE_LISTS: "true"` your server sends what it finds to the shared list an
 | The second, and the length of the video | Faces, not even as numbers |
 | The names of the actors there | Who watched, when or where |
 
-One look is enough to put a name on the list. Whoever pauses there next sees it, and their server looks at the picture too. From then on a name needs at least half of the servers that looked. If it's exactly half, the newest look decides.
+One look is enough to put a name on the list. Whoever pauses there next sees it, and their server looks at the picture too. From then on a name needs at least half of the servers that looked. If it's exactly half, the newest look decides. After four looks at the same moment that's enough: only one in ten still looks there, in case a newer version finds more.
 
 So that nobody can poison the list:
 
@@ -318,7 +322,7 @@ So that nobody can poison the list:
 | `SHARE_LISTS` | `true` | See [the shared list](#the-shared-list) |
 | `KEY` | none | Something nobody can guess that has to be in the address, as in `https://xray.example.com/api/KEY`: 8 to 64 letters, numbers, `-` or `_`. More than one: `My Player: key-one, Other App: key-two` |
 | `WEB_APPS` | none | Only for apps that run in a browser: their addresses, with commas between them, such as `https://jellyfin.example.com` |
-| `PER_HOME` | `30` | How often one home may ask in a minute. `0` is no limit. |
+| `PER_HOME` | `60` | How often one home may ask in a minute. `0` is no limit. |
 | `PROXY_HEADER` | none | Behind a proxy: the header with the visitor's address, such as `X-Forwarded-For` |
 | `READERS` | `1` | How many pictures it can look at together. Each one more takes about 350 MB of memory. |
 | `THREADS` | `2` | How many processor cores it may use for a picture |
@@ -326,7 +330,7 @@ So that nobody can poison the list:
 
 ## Privacy
 
-- Your server throws a picture away as soon as it has looked at it, and it doesn't keep who asked.
+- Your server throws a picture away as soon as it has looked at it, and it doesn't keep who asked. Only if it isn't sure about somebody, the cut-out of that face stays in memory for ten minutes, so your app can show it. The faces of a picture stay for two minutes, as numbers, because apps often send the same one again.
 - The faces of a cast are only in memory, as numbers, and gone two days after somebody last watched the title. They come from photos of the actors and from pictures of the film or show at TMDB and TVmaze.
 - The shared list doesn't keep addresses or times of day. It marks every look, so a server counts once and a bad one can be locked out. The mark is different in every title, so it doesn't show what else somebody watches.
 - To know the cast, your server asks TMDB, TVmaze, Wikidata and Wikimedia, and a subtitle site to learn which characters are mentioned.
@@ -336,7 +340,7 @@ It only compares a face with the cast of that one title, so it can't tell you wh
 ## Rules
 
 - Free for everything that doesn't earn money, see [LICENSE](LICENSE). If your app does, ask first.
-- Name the sources in your app: "Cast: TVmaze" for shows, "Cast: Wikidata, photos: TVmaze" for films. If the answer has `"tmdb": true`, it's "Cast: TMDB, TVmaze", with [their logo](https://www.themoviedb.org/about/logos-attribution) and this sentence: "This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB."
+- Name the sources in your app. `credit` has the right words for it: "Cast: TVmaze" for shows, "Cast: Wikidata, photos: TVmaze" for films. If it says "Cast: TMDB, TVmaze", or if the answer has `"tmdb": true`, your app also needs [their logo](https://www.themoviedb.org/about/logos-attribution) and this sentence: "This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB."
 - If you show the real people: "Wikidata, photos: Wikimedia", with `by` next to each photo, and "Text: Wikipedia" for their text.
 - There's no guarantee that a name is right or that the shared list is always there.
 

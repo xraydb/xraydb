@@ -237,21 +237,24 @@ def subtitles(imdb, season=None, episode=None):
 
 
 def show(ids, season, episode):
-    """(which episode this is for everybody, its IMDb number, [{name, role, photos: [addresses], face: address, voice, here}]). Who only lends their
-    voice has a face to show, but no photos to compare with. here: listed for this very episode, not only for the show.
+    """(which episode this is for everybody, its IMDb number, [{name, role, photos: [addresses], face: address, voice, here}], whether the numbers fit). Who
+    only lends their voice has a face to show, but no photos to compare with. here: listed for this very episode, not only for the show. If the numbers
+    don't fit, TVmaze has no show with them or one with another IMDb number: they may be those of the episode itself, see show_of().
     """
-    found, imdb = None, ids.get("Imdb")
+    found, imdb, fits = None, ids.get("Imdb"), False
     for key, name in (("Tvdb", "thetvdb"), ("Imdb", "imdb")):
         if ids.get(key) and not found:
             try:
                 hit = ask(f"{MAZE}/lookup/shows?{name}={ids[key]}")
-                found = int(hit["id"])
-                imdb = imdb or (hit.get("externals") or {}).get("imdb")
             except urllib.error.HTTPError as e:
                 if e.code != 404:
                     raise
+            else:
+                found, theirs = int(hit["id"]), (hit.get("externals") or {}).get("imdb")
+                fits = not (imdb and theirs) or imdb == theirs
+                imdb = imdb or theirs
     if not found:
-        return None, imdb, []
+        return None, imdb, [], False
 
     def guests():
         try:
@@ -288,7 +291,7 @@ def show(ids, season, episode):
     shared = Counter(a for p in people.values() for a in p["photos"])
     for p in people.values():
         p["photos"] = [] if p["voice"] else [a for a in p["photos"] if shared[a] == 1]
-    return f"maze{found}:{season}:{episode}", imdb, list(people.values())
+    return f"maze{found}:{season}:{episode}", imdb, list(people.values()), fits
 
 
 def portrait(name, store, back=False):
@@ -326,8 +329,34 @@ def number_of(ids, series):
     return ids.get("Tmdb")
 
 
+def show_of(ids, episode=None):
+    """({Imdb, Tvdb, Tmdb} of the show, [season, episode]) if these are the numbers of an episode itself, which is what a media server has for one. ({}, None)
+    if they are those of a show and the episode is missing. Else nothing. TheTVDB's number of an episode can also be that of some show, so if a season
+    comes with it, it only counts if that is the right one."""
+    bare = False
+    for key, source in (("Imdb", "imdb_id"), ("Tvdb", "tvdb_id")) if KEY else ():
+        hit = ask(f"{TMDB}find/{ids[key]}?external_source={source}") if ids.get(key) else {}
+        if hit.get("movie_results") or hit.get("tv_results") and episode:
+            return None
+        bare = bare or bool(hit.get("tv_results"))
+        if bare and key == "Imdb":
+            break
+        for own in hit.get("tv_episode_results") or []:
+            there = [int(own["season_number"]), int(own["episode_number"])]
+            if key == "Tvdb" and episode and there != episode:
+                continue
+            more = ask(f"{TMDB}tv/{int(own['show_id'])}/external_ids")
+            numbers = dict(Imdb=more.get("imdb_id"), Tvdb=more.get("tvdb_id"), Tmdb=own["show_id"])
+            return {
+                k: str(v)
+                for k, v in numbers.items()
+                if re.fullmatch("tt[0-9]{5,10}" if k == "Imdb" else "[0-9]{1,9}", str(v))
+            }, episode or there
+    return ({}, None) if bare else None
+
+
 def credits(ids, episode=None):
-    """(TMDB's number of the title, [{name, role, photos, face, voice}]): everybody in a film or in that very episode, the main people first.
+    """(TMDB's number of the title, [{name, role, photos, face, voice, id}]): everybody in a film or in that very episode, the main people first.
     Somebody who only lends their voice gets no photo, and extras without a photo are left out."""
     number, people = number_of(ids, episode), {}
     if not number:
@@ -372,7 +401,7 @@ def credits(ids, episode=None):
 @lru_cache(2000)
 def other_names(number):
     """What else TMDB knows somebody as, by their number there."""
-    return frozenset(plain(n) for n in ask(f"{TMDB}person/{int(number)}", True).get("also_known_as") or [])
+    return frozenset(plain(n) for n in ask(f"{TMDB}person/{int(number)}").get("also_known_as") or [])
 
 
 words = lambda text, least=2: {
@@ -427,7 +456,7 @@ def joined(people, more):
                 p["photos"] or ([] if p["voice"] else q["photos"]),
                 True,
             )
-            p["also"] = q["name"]
+            p["also"], p["id"] = q["name"], q.get("id")
             alone = [a for a in alone if a is not p]
         else:
             out.append(q)

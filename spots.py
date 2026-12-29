@@ -182,6 +182,30 @@ class Spots:
             for length, second, looks, faces in ((l, s, json.loads(k), f) for l, s, k, f in rows)
         ]
 
+    def strike(self, title, length, second, name, around):
+        """Takes a name out of every look around there, because people said that's not them. [(length, second, faces, [names that are left])] of what changed."""
+        out, wrong = [], plain(name)
+        with self.book.change():
+            for key, l, s, faces, looks in self.ask(
+                f"SELECT id, length, second, faces, looks FROM {self.table} WHERE title = ? AND second BETWEEN ? AND ? AND ABS(length - ?) <= ?",
+                title,
+                second - around,
+                second + around,
+                length,
+                CUT,
+            ):
+                looks = json.loads(looks)
+                if not any(plain(n) == wrong for seen in looks.values() for n in seen):
+                    continue
+                looks = {home: [n for n in seen if plain(n) != wrong] for home, seen in looks.items()}
+                out.append((l, s, faces, there(looks)))
+                self.ask(
+                    f"UPDATE {self.table} SET looks = ? WHERE id = ?",
+                    json.dumps(looks, ensure_ascii=False),
+                    key,
+                )
+        return out
+
     def without(self, title, home):
         """Takes back every look of this home at a title. How many there were."""
         n = 0
