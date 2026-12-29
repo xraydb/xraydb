@@ -124,7 +124,9 @@ The answer:
 
 ### Taking the picture
 
-640 pixels wide is enough, about 25 to 45 KB. Take the video itself, without your buttons over it.
+1600 pixels wide is best, about 80 to 160 KB. With 640 it often misses people whose faces are small, more than 1600 doesn't find anybody else, and the answer takes just as long with every size. Take the video itself, without your buttons over it.
+
+If somebody is turned away, send a second picture from two seconds earlier and show the people from both. In one scene, everybody had a name in 60 of 100 pauses with 640 pixels, in 78 with 1280, and in 92 with the second picture.
 
 | Player | How |
 | --- | --- |
