@@ -13,9 +13,9 @@ left, top, width and height in thousandths.
 real: only if the app asks for it with "real": true, and only for a part that is somebody who lived: {name, about, born, photo, by, page,
 ending: {about, died}} in that language. ending gives the end away, so it is for after the film.
 
-It only compares with the cast of that one title. The picture is thrown away as soon as the faces are read, and nothing about who asked is
-kept or written down. The faces of the cast are read when somebody presses X-Ray, are only in memory, and gone two days after somebody last
-watched the title. What is saved is in store.py and spots.py. All settings are at the top of this file, in share.py and in cast.py.
+It only compares with the cast of that one title: with their photos, and with their faces in pictures from the title itself, which it finds with those
+photos. The picture somebody sends is thrown away as soon as the faces are read, and nothing about who asked is kept or written down. The faces of the
+cast are read when somebody presses X-Ray, are only in memory, and gone two days after somebody last watched the title. What is saved is in store.py and spots.py. All settings are at the top of this file, in share.py and in cast.py.
 """
 
 import base64, collections, contextlib, hashlib, ipaddress, itertools, json, os, queue, re, signal, threading, time
@@ -29,7 +29,7 @@ from spots import CUT, cant_tell, near, plain, together
 from store import Store
 from uses import Uses
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 MOST = 1_500_000  # bytes in one question
 # so many pictures at the same time, about 350 MB of memory each
 READERS = int(os.environ.get("READERS", "1"))
@@ -58,6 +58,8 @@ KEYS = keys_of(os.environ.get("KEY", ""))
 # so many questions a minute from one home, 0: no limit
 PER_HOME = Limit(int(os.environ.get("PER_HOME", "30")), 60)
 WRONG = Limit(30, 60)  # wrong keys from one home, so nobody can try them all
+# how a cast is put together: what was saved another way is read again
+RULES = 2
 UNREAD = 6  # so many casts one home may have looked up at the same time
 # behind a proxy: the header it writes the visitor's address into, such as X-Forwarded-For
 PROXY = os.environ.get("PROXY_HEADER", "").strip()
@@ -82,6 +84,7 @@ meeting, extras = threading.BoundedSemaphore(16), threading.BoundedSemaphore(2)
 hurry = []  # one entry for everybody who waits for the faces of a cast
 # true stories are looked up one after another; {which one: when it may be looked up again}
 stories, looking = ThreadPoolExecutor(1), {}
+sights = ThreadPoolExecutor(1)  # so are the pictures from the titles themselves
 
 
 class Wrong(Exception):
@@ -170,6 +173,40 @@ def learn(address):
     return found
 
 
+def everybody_in(address):
+    """([(a face, its numbers)], how wide the picture is) of a picture from the title itself. Each step takes its own turn, so nobody in front of a TV has to
+    wait for all of it."""
+    if address in met:
+        met[address] = met[address][0], time.time()
+        return met[address][0]
+    raw = casts.get(address, back=True)
+    img = cv2.imdecode(
+        np.frombuffer(raw, np.uint8),
+        cv2.IMREAD_REDUCED_COLOR_2 if max(size_of(raw)) > 2800 else cv2.IMREAD_COLOR,
+    )
+    found, wide = [], 1280
+    if img is not None:
+        wide = min(1280, img.shape[1])
+        img = cv2.resize(img, (wide, img.shape[0] * wide // img.shape[1]), interpolation=cv2.INTER_AREA)
+        with turn() as reader:
+            seen = reader.find(img)
+        for f in seen:
+            with turn() as reader:
+                found.append((f[0], reader.numbers(img, f)))
+    met[address] = (found, wide), time.time()
+    return found, wide
+
+
+def two_by_two(places):
+    """Looks at pictures from a title when no cast photo waits, never more than two at once: if their site is slow, all others would have to wait."""
+    jobs = collections.deque()
+    for i, a in enumerate(places):
+        jobs.append(photos.add(5000 + i, everybody_in, a))
+        if len(jobs) == 2:
+            yield jobs.popleft()
+    yield from jobs
+
+
 def film_of(imdb):
     """(whether it is from TMDB, who is in a film as {name: {role, photos, voice}}), the same for everybody who watches it: from TMDB if we have
     a key, else or if that doesn't work from Wikidata. imdb: its number there, or "tmdb" and the number at TMDB.
@@ -226,6 +263,8 @@ class Title:
         self.asked = {}
         self.voices = set()  # who is only heard: they are in the list, but never found in a picture
         self.by = {}  # films only: the photo somebody is known by
+        self.scenes = {}  # their faces in pictures from the title itself
+        self.places = None  # where pictures from the title itself are, once that is looked up
         # IMDb's number of the film or the whole show, and by language whom somebody plays in real life
         self.story, self.real = None, {}
         # the roles only help with the subtitles: they come from somebody's app, so nobody else sees them
@@ -236,8 +275,8 @@ class Title:
     def read(self, want, now):
         try:
             note = store.note("titles", self.key)
-            # what was saved before version 1.1, or before we had TMDB, is read again
-            if note and ("story" in note and ("tmdb" in note or not casts.KEY) or not want):
+            # what was saved before version 1.2, or before we had TMDB, is read again
+            if note and (note.get("rules") == RULES and ("tmdb" in note or not casts.KEY) or not want):
                 self.voices = voices_of(note["people"])
                 self.said, self.shared, self.people, self.main = (
                     note["said"],
@@ -248,6 +287,7 @@ class Title:
                 self.tmdb, self.story = note.get("tmdb", False), note.get("story")
                 common.of(self.shared)
                 self.told("", True)
+                self.find_places(want)
                 self.early(now)
             else:
                 ids, episode = dict(want["ids"]), want["episode"]
@@ -255,6 +295,7 @@ class Title:
                     ids["Imdb"] = casts.imdb_of(ids["Tmdb"], bool(episode))
                 if episode:
                     self.show(ids, episode)
+                    self.find_places(want)
                     self.early(now)
                 else:
                     self.film(
@@ -287,11 +328,27 @@ class Title:
                     main=self.main,
                     tmdb=self.tmdb,
                     story=self.story,
+                    rules=RULES,
                 ),
                 7,
             )
         else:
             self.until = time.time() + 3600  # no subtitles, or nobody found: ask again soon
+
+    def find_places(self, want):
+        """Where pictures from the title itself are. If a site doesn't answer, what the others have has to do for now."""
+
+        def look():
+            key = "scenes " + self.shared
+            found = store.note("titles", key)
+            if found is None and want:
+                found, all_answered = casts.scenes(want["ids"], self.shared, want["episode"])
+                if all_answered:
+                    store.keep("titles", key, found, 30 if found else 3)
+            return found or []
+
+        if self.shared:
+            self.places = back.submit(look)
 
     def lines(self, texts):
         """How often each character is named, if the subtitles come in time."""
@@ -299,10 +356,15 @@ class Title:
             texts = texts.result(8) if texts else []
         except Exception:
             texts = []
+        # never named means little for somebody who is listed for this very title, but a show lists everybody it ever had
         if texts and self.people:
-            self.said = casts.said(
-                [dict(p, role=p["role"] or self.roles.get(p["name"], "")) for p in self.people], texts
-            )
+            here = {p["name"] for p in self.people if p.get("here", True)}
+            self.said = {
+                n: c or (None if n in here else c)
+                for n, c in casts.said(
+                    [dict(p, role=p["role"] or self.roles.get(p["name"], "")) for p in self.people], texts
+                ).items()
+            }
         self.heard.set()
 
     def show(self, ids, episode):
@@ -346,6 +408,11 @@ class Title:
         self.shared = imdb
         self.story = imdb if imdb and imdb.startswith("tt") else None
         common.of(imdb)
+        self.find_places(
+            dict(
+                ids=dict(Tmdb=imdb[4:]) if imdb and imdb.startswith("tmdb") else dict(Imdb=imdb), episode=None
+            )
+        )
         texts, rows = desk.submit(casts.subtitles, imdb) if self.story else None, (
             desk.submit(film_of, imdb) if imdb else None
         )
@@ -493,6 +560,7 @@ class Title:
                     1000,
                 )
                 self.greet(unknown(), 1, 1100)
+                self.one_person()
             finally:
                 extras.release()
         else:
@@ -502,6 +570,61 @@ class Title:
             f"faces: {len(self.known)} of {len(self.people)} people; main ones in {first:.1f} s, all named ones in {likely:.1f} s, {'everybody' if everybody else 'not the others'} in {time.time()-t:.1f} s",
             flush=True,
         )
+        if everybody and self.known and self.places:
+            sights.submit(self.look_around)
+
+    def look_around(self):
+        """In the title's own pictures people look as they do in the title, unlike in the photos of the cast. Whoever is surely somebody of the cast there, by
+        those photos alone, is compared with that face too from now on."""
+        t, found_in, n = time.time(), {}, 0
+        try:
+            places = self.places.result(90)
+        except Exception as e:
+            return print("no scenes:", type(e).__name__, str(e)[:60], flush=True)
+        for job in two_by_two(places):
+            try:
+                found, wide = job.result()
+            except Exception as e:
+                print("scene failed:", type(e).__name__, str(e)[:60], flush=True)
+                continue
+            for name, numbers in faces.certain(found, self.known, self.said, wide):
+                mine = found_in.setdefault(name, [])
+                if not faces.same_picture(numbers, mine):
+                    mine.append(numbers)
+                    n += 1
+            self.scenes = {name: list(seen) for name, seen in found_in.items()}
+        print(
+            f"scenes: {n} more faces of the cast in {len(places)} pictures, {time.time()-t:.1f} s", flush=True
+        )
+
+    def one_person(self):
+        """Somebody TVmaze and TMDB know under different names, with the same part and the same face."""
+        left = {
+            who: [p for p in self.people if p.get("alone") == who and p["name"] in self.known]
+            for who in ("TVmaze", "TMDB")
+        }
+        for q in left["TMDB"]:
+            p = next(
+                (
+                    p
+                    for p in left["TVmaze"]
+                    if casts.same_part(p["role"], q["role"])
+                    and faces.same_face(self.known[p["name"]], self.known[q["name"]])
+                ),
+                None,
+            )
+            if not p:
+                continue
+            with self.pen:
+                self.known = {
+                    n: v + self.known[q["name"]] if n == p["name"] else v
+                    for n, v in self.known.items()
+                    if n != q["name"]
+                }
+            p["here"] = True
+            p["also"] = q["name"]
+            self.people = [r for r in self.people if r is not q]
+            print("one person:", p["name"], "=", q["name"], flush=True)
 
     # in a show the part and the person have a photo each; in a film a second one only gave strangers wrong names
     def two(self):
@@ -608,7 +731,8 @@ def spots_of(title, length):
     write anything else onto a TV."""
     if not title.shared:
         return []
-    cast = {plain(p["name"]): p["name"] for p in title.people}
+    # another server may write somebody in another way
+    cast = {plain(name): p["name"] for key in ("also", "name") for p in title.people if (name := p.get(key))}
     out = []
     for l, s, names, homes, seen in together(store.spots.of(title.shared), common.of(title.shared, 1)):
         names = [cast[k] for k in map(plain, names) if k in cast]
@@ -753,7 +877,7 @@ def tell_who(body, asker):
         spent = time.time() - t
         title.heard.wait(max(0, title.start + 2.5 - time.time()) if title.main else 12)
         while True:  # the first look at a title in two days: its cast photos may still be on their way
-            people = faces.name(found, title.known, title.said, img.shape[1])
+            people = faces.name(found, title.known, title.said, img.shape[1], title.scenes)
             late = time.time() - t
             if (
                 sum(p["sure"] for p in people) == len(found)
@@ -967,7 +1091,12 @@ def forget(now):
     with titles_lock:
         for k in [k for k, t in titles.items() if t.used < now - 2 * DAY]:
             del titles[k]
-        needed = {a for t in titles.values() for p in t.people for a in p["photos"][:2]}
+        needed = {a for t in titles.values() for p in t.people for a in p["photos"][:2]} | {
+            a
+            for t in titles.values()
+            if t.places and t.places.done() and not t.places.exception()
+            for a in t.places.result()
+        }
     old = sorted((used, a) for a, (_, used) in list(met.items()) if a not in needed)
     for i, (used, a) in enumerate(old):
         if used < now - 2 * DAY or len(old) - i > 40000:

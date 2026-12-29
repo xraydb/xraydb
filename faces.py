@@ -16,15 +16,16 @@ SIZES = (960, 640, 320, 200)
 # enough for cast photos: the same numbers in half the time (355 photos)
 PORTRAIT = (640, 320, 200)
 IS_A_FACE = 0.3
-# How much each clue counts, learned from 1737 faces in 15 films and episodes and from how much they look like the people of 24 casts, always tested on
-# titles that weren't used for learning. First for a person: likeness for EdgeFace, for SFace, their character's share of
-# all names that are said, never named at all. Then for "nobody I know": always, a face from the side, a small one, how clear SFace finds it (a
+# How much each clue counts, learned from about 5,000 faces in 60 films and episodes and from how much they look like the people
+# of all other casts, always tested on titles that weren't used for learning. First for a person: likeness for EdgeFace, for SFace,
+# their character's share of all names that are said, never named and not listed for this episode, how many pictures from the title itself there are of them
+# (with more of them a stranger is more easily like one). Then for "nobody I know": always, a face from the side, a small one, how clear SFace finds it (a
 # clear face must look more like its photo than a dim one), how sure the finder is.
 CLUES = dict(
-    subtitles=((35.84, 17.65, 3.44, -4.6), (11.327, 0.979, -0.799, 0.913, -12.482)),
-    none=((35.22, 15.3, 0, 0), (15.92, 0.836, -0.917, 0.943, -14.239)),
+    subtitles=((32.29, 6.85, 2.44, -6.18, -1.19), (6.333, 0.47, -0.677, 0.721, -6.682)),
+    none=((33.87, 6.89, 0, 0, -0.69), (11.779, 0.594, -0.659, 0.85, -9.907)),
 )
-# Over 0.6 about 95 of 100 faces get their name, and of 100 strangers 1 gets one. Over 0.3 that is 97 and 2.
+# Over 0.6, in scenes from films, 92 of 100 faces get their name, also from the side and in the dark, and of 250 strangers 1 gets one. Over 0.3 that is 93 and 3.
 MAYBE, SURE = 0.3, 0.6
 
 
@@ -172,16 +173,24 @@ class Reader:
         return self.numbers(img, max(clear, key=lambda f: f[0][2] * f[0][3]))
 
 
-def alike(numbers, photos):
-    """How much a face looks like a person's photos, for both models. Two strangers get about 0."""
-    return max(float(numbers[0] @ p[0]) for p in photos), max(
-        (float(numbers[1] @ p[1]) - 0.11) / 0.89 for p in photos
+def alike(faces, people):
+    """How much each face looks like the most alike picture of each person, for both models: two tables, faces x people. Two strangers get about 0."""
+    edge, sface = (
+        np.stack(
+            [
+                (np.stack([v[i] for _, v in faces]) @ np.stack([p[i] for p in pictures]).T).max(1)
+                for pictures in people
+            ],
+            1,
+        )
+        for i in (0, 1)
     )
+    return edge, (sface - 0.11) / 0.89
 
 
-def name(faces, cast, said=None, width=1280):
+def name(faces, cast, said=None, width=1280, scenes=None):
     """faces: [(face, numbers)], cast: {name: [numbers, one for each photo]}, said: {name: how often the character is mentioned, None
-    if the role has no name}, or None without subtitles. Nobody can be in the picture twice, so the clearest face goes first.
+    if that says nothing}, or None without subtitles, scenes: {name: [numbers of their face in pictures from the title itself]}. Nobody can be in the picture twice, so the clearest face goes first.
     """
     names = [n for n, photos in cast.items() if photos]
     out = []
@@ -191,12 +200,14 @@ def name(faces, cast, said=None, width=1280):
     person, nobody = CLUES["subtitles" if said else "none"]
     told = [(said or {}).get(n) for n in names]
     count = np.array([t or 0 for t in told]) + 0.5
+    scenes = scenes or {}
+    edge, sface = alike(faces, [cast[n] + scenes.get(n, []) for n in names])
     score = (
-        np.array(
-            [[person[0] * a + person[1] * b for a, b in (alike(v, cast[n]) for n in names)] for _, v in faces]
-        )
+        person[0] * edge
+        + person[1] * sface
         + person[2] * np.log(count / count.sum()) / 3
         + person[3] * np.array([t == 0 for t in told])
+        + person[4] * np.log1p([len(scenes.get(n, [])) for n in names])
     )
     nobody = np.array(
         [np.dot(nobody, (1, aside(f), f[2] * 1280 / width < 70, v[2], f[14])) for f, v in faces]
@@ -221,3 +232,25 @@ def name(faces, cast, said=None, width=1280):
             )
         )
     return sorted(out, key=lambda p: (not p["sure"], -p["size"]))
+
+
+def certain(faces, cast, said, width):
+    """[(name, numbers)]: who in a picture from the title itself is surely somebody of the cast, by their photos alone, and clear enough to learn from. Of 620
+    such faces a much stronger model found none wrong."""
+    named = {tuple(p["box"]): p["name"] for p in name(faces, cast, said, width) if p["sure"]}
+    return [
+        (named[box], v) for f, v in faces if (box := tuple(float(x) for x in f[:4])) in named and v[2] >= 8
+    ]
+
+
+def same_picture(numbers, others):
+    """The same picture comes in several colors."""
+    return any(float(numbers[0] @ o[0]) > 0.9 for o in others)
+
+
+def same_face(photos, others):
+    """Whether two people are one, by their photos."""
+    return (
+        max(float(a[0] @ b[0]) for a in photos for b in others) >= 0.5
+        and max(float(a[1] @ b[1]) for a in photos for b in others) >= 0.45
+    )

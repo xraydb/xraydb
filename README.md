@@ -16,7 +16,7 @@ In true stories it can also tell your app who the real people were. You decide w
 
 Two processor cores, 1 GB of free memory and 700 MB of disk are enough. It runs on Intel, AMD and ARM machines and needs no graphics card.
 
-1. Get a free API key from [TMDB](https://www.themoviedb.org/settings/api). That's where the cast of films comes from. Without it the server still works, but films show far fewer people: *Knives Out* has 11 instead of 31.
+1. Get a free API key from [TMDB](https://www.themoviedb.org/settings/api). That's where the cast of films comes from, and pictures from the film itself, so the server also knows people in costume or make-up. Without it the server still works, but films show far fewer people: *Knives Out* has 11 instead of 31.
 2. Save this as `docker-compose.yml`, with your key in it, and run `docker compose up -d`:
 
 ```yaml
@@ -124,9 +124,9 @@ The answer:
 
 ### Taking the picture
 
-1600 pixels wide is best, about 80 to 160 KB. With 640 it often misses people whose faces are small, more than 1600 doesn't find anybody else, and the answer takes just as long with every size. Take the video itself, without your buttons over it.
+1600 pixels wide is best, about 80 to 160 KB. With 640 it misses more people, because small faces get too small. More than 1600 doesn't find anybody else, and the answer takes just as long with every size. Take the video itself, without your buttons over it.
 
-If somebody is turned away, send a second picture from two seconds earlier and show the people from both. In one scene, everybody had a name in 60 of 100 pauses with 640 pixels, in 78 with 1280, and in 92 with the second picture.
+One picture only shows who faces the camera right then. So send two more, from 4 seconds before and 4 seconds after, each with its own `at`, and add the people from them. In 174 pauses in 16 films and shows, the paused picture alone named 39 % of the people in the scene, and all three together 76 %. In mpv a second, invisible player can take these pictures, so the video on the screen doesn't move.
 
 | Player | How |
 | --- | --- |
@@ -327,7 +327,7 @@ So that nobody can poison the list:
 ## Privacy
 
 - Your server throws a picture away as soon as it has looked at it, and it doesn't keep who asked.
-- The faces of a cast are only in memory, as numbers, and gone two days after somebody last watched the title.
+- The faces of a cast are only in memory, as numbers, and gone two days after somebody last watched the title. They come from photos of the actors and from pictures of the film or show at TMDB and TVmaze.
 - The shared list doesn't keep addresses or times of day. It marks every look, so a server counts once and a bad one can be locked out. The mark is different in every title, so it doesn't show what else somebody watches.
 - To know the cast, your server asks TMDB, TVmaze, Wikidata and Wikimedia, and a subtitle site to learn which characters are mentioned.
 

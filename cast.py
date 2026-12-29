@@ -2,10 +2,11 @@
 Shows: TVmaze (CC BY-SA), the regulars and the guests of that very episode. Films: Wikidata (CC0), with TVmaze's photos of the same
 people, or Wikimedia Commons' if TVmaze has none. Commons photos are only used to compare, never shown: each has its own author to name.
 With a key in TMDB_KEY: films from TMDB instead of Wikidata, and the guests TVmaze doesn't have. TMDB's photos are only used to compare too.
+Pictures from the title itself, only to compare: of a show TVmaze's from every episode of the season, and TMDB's.
 In true stories, if the app wants to know: whom an actor plays in real life, from Wikidata, with photos from Commons and who took them.
 This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB."""
 
-import json, os, re, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import difflib, json, os, re, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from spots import plain
@@ -19,7 +20,11 @@ KEY = "" if " " in KEY else KEY
 HOSTS = ("tvmaze.com", "wikidata.org", "wikimedia.org", "strem.io", "themoviedb.org", "tmdb.org")
 MOST = 12_000_000
 SUBTITLES = "https://opensubtitles-v3.strem.io/subtitles/"
-TMDB, PROFILES = "https://api.themoviedb.org/3/", "https://image.tmdb.org/t/p/h632"
+TMDB, PROFILES, SCENES = (
+    "https://api.themoviedb.org/3/",
+    "https://image.tmdb.org/t/p/h632",
+    "https://image.tmdb.org/t/p/w1280",
+)
 MAZE, WIKIDATA, COMMONS = (
     "https://api.tvmaze.com",
     "https://www.wikidata.org/w/api.php?format=json&action=",
@@ -231,8 +236,9 @@ def subtitles(imdb, season=None, episode=None):
 
 
 def show(ids, season, episode):
-    """(which episode this is for everybody, its IMDb number, [{name, role, photos: [addresses], face: address, voice}]). Who only lends their
-    voice has a face to show, but no photos to compare with."""
+    """(which episode this is for everybody, its IMDb number, [{name, role, photos: [addresses], face: address, voice, here}]). Who only lends their
+    voice has a face to show, but no photos to compare with. here: listed for this very episode, not only for the show.
+    """
     found, imdb = None, ids.get("Imdb")
     for key, name in (("Tvdb", "thetvdb"), ("Imdb", "imdb")):
         if ids.get(key) and not found:
@@ -261,7 +267,14 @@ def show(ids, season, episode):
     for r in own + rows:
         p = people.setdefault(
             r["person"]["name"],
-            dict(name=r["person"]["name"], role=r["character"]["name"], photos=[], face="", voice=True),
+            dict(
+                name=r["person"]["name"],
+                role=r["character"]["name"],
+                photos=[],
+                face="",
+                voice=True,
+                here=r in own,
+            ),
         )
         p["voice"] = p["voice"] and bool(r.get("voice"))
         for image in (r["character"].get("image"), r["person"].get("image")):
@@ -270,8 +283,10 @@ def show(ids, season, episode):
         p["face"] = p["face"] or (
             (r["person"].get("image") or r["character"].get("image") or {}).get("medium") or ""
         )
+    # everybody who ever played the Queen has the same photo of her
+    shared = Counter(a for p in people.values() for a in p["photos"])
     for p in people.values():
-        p["photos"] = [] if p["voice"] else p["photos"]
+        p["photos"] = [] if p["voice"] else [a for a in p["photos"] if shared[a] == 1]
     return f"maze{found}:{season}:{episode}", imdb, list(people.values())
 
 
@@ -293,23 +308,27 @@ def portrait(name, store, back=False):
     return store.noted("portraits", name, look, 90, 14)
 
 
+def number_of(ids, series):
+    """TMDB's number of a film or show, or nothing."""
+    for key, source in (("Imdb", "imdb_id"), ("Tvdb", "tvdb_id")):
+        hit = ids.get(key) and next(
+            iter(
+                ask(f"{TMDB}find/{ids[key]}?external_source={source}").get(
+                    "tv_results" if series else "movie_results"
+                )
+                or []
+            ),
+            None,
+        )
+        if hit:
+            return hit["id"]
+    return ids.get("Tmdb")
+
+
 def credits(ids, episode=None):
     """(TMDB's number of the title, [{name, role, photos, face, voice}]): everybody in a film or in that very episode, the main people first.
     Somebody who only lends their voice gets no photo, and extras without a photo are left out."""
-    number, people = None, {}
-    for key, source in (("Imdb", "imdb_id"), ("Tvdb", "tvdb_id")):
-        if ids.get(key) and not number:
-            number = next(
-                (
-                    hit["id"]
-                    for hit in ask(f"{TMDB}find/{ids[key]}?external_source={source}").get(
-                        "tv_results" if episode else "movie_results"
-                    )
-                    or []
-                ),
-                None,
-            )
-    number = number or ids.get("Tmdb")
+    number, people = number_of(ids, episode), {}
     if not number:
         return None, []
     try:
@@ -339,6 +358,7 @@ def credits(ids, episode=None):
                 photos=[],
                 face="",
                 voice=True,
+                here=True,
             ),
         )
         p["voice"] = p["voice"] and "(voice" in low
@@ -347,16 +367,122 @@ def credits(ids, episode=None):
     return number, list(people.values())[:60]
 
 
+words = lambda text, least=2: {
+    w
+    for w in re.findall(
+        r"\w+", "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c)).lower()
+    )
+    if len(w) >= least
+}
+
+
+def same_part(a, b):
+    """At least half of the words are the same, as in "Bobby 'Bacala' Baccalieri" and "Bobby Baccalieri Jr.". Player 069 isn't Player 244."""
+    a, b = words(a, 3), words(b, 3)
+    numbers = [{w for w in s if w.isdigit()} for s in (a, b)]
+    return (
+        bool(a and b)
+        and 2 * len(a & b) >= min(len(a), len(b))
+        and not (all(numbers) and not numbers[0] & numbers[1])
+    )
+
+
+def same_name(p, q):
+    """TMDB writes some names in another way: Kim Yun-jin is Kim Yoon Jin in TVmaze, and some have married. With the same part that is one person."""
+    if not same_part(p["role"], q["role"]):
+        return False
+    return (
+        difflib.SequenceMatcher(None, plain(p["name"]), plain(q["name"])).ratio() >= 0.7
+        or plain(p["role"]) == plain(q["role"])
+        and bool(words(p["role"], 3) - NO_NAME)
+        and bool(words(p["name"], 3) & words(q["name"], 3))
+    )
+
+
 def joined(people, more):
     """TVmaze's people and after them those only TMDB has. Whoever has no photo or part in TVmaze gets TMDB's."""
-    known = {plain(p["name"]): p for p in people}
+    known, theirs, out = {plain(p["name"]): p for p in people}, {plain(q["name"]) for q in more}, []
+    alone = [p for p in people if plain(p["name"]) not in theirs]
     for q in more:
-        p = known.get(plain(q["name"]))
+        p = known.get(plain(q["name"])) or next((p for p in alone if same_name(p, q)), None)
         if p:
-            p["role"], p["photos"] = p["role"] or q["role"], p["photos"] or (
-                [] if p["voice"] else q["photos"]
+            p["role"], p["photos"], p["here"] = (
+                p["role"] or q["role"],
+                p["photos"] or ([] if p["voice"] else q["photos"]),
+                True,
             )
-    return people + [q for q in more if plain(q["name"]) not in known]
+            p["also"] = q["name"]
+            alone = [a for a in alone if a is not p]
+        else:
+            out.append(q)
+    # perhaps one person after all, their photos will tell: Hoyeon is Jung Ho Yun in TVmaze
+    for p in alone if out else []:
+        p["alone"] = "TVmaze"
+    for q in out:
+        q["alone"] = "TMDB"
+    return people + out
+
+
+def scenes(ids, shared, episode=None):
+    """(addresses of pictures from the title itself, whether every site answered). There people look as they do in it, with its hair, light and age. For an
+    episode one from each episode of the season (TVmaze, no key), all TMDB has of this one and ten of the show, for a film thirty.
+    """
+    missing = []
+
+    def answer(url):
+        try:
+            return ask(url, True)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                missing.append(url)
+        except Exception as e:
+            missing.append(url)
+            print("no scenes from", urllib.parse.urlsplit(url).hostname + ":", type(e).__name__, flush=True)
+        return None
+
+    def season():
+        if not episode or not (shared or "").startswith("maze"):
+            return []
+        number = next(
+            (
+                s["id"]
+                for s in answer(f"{MAZE}/shows/{shared[4:].split(':')[0]}/seasons") or []
+                if s["number"] == episode[0]
+            ),
+            None,
+        )
+        rows = [r for r in number and answer(f"{MAZE}/seasons/{number}/episodes") or [] if r.get("image")]
+        return [
+            r["image"]["original"]
+            for r in sorted(rows, key=lambda r: abs((r.get("number") or 0) - episode[1]))[:24]
+        ]
+
+    def tmdb():
+        try:
+            number = number_of(ids, episode) if KEY else None
+        except Exception as e:
+            missing.append("find")
+            number = None
+            print("no scenes from TMDB:", type(e).__name__, flush=True)
+        if not number:
+            return []
+        where, textless = (
+            f"{TMDB}{'tv' if episode else 'movie'}/{number}/",
+            "images?include_image_language=null",
+        )
+        pictures = lambda got, kind, most: [
+            SCENES + r["file_path"]
+            for r in (got or {}).get(kind) or []
+            if re.fullmatch(r"/[\w.-]+", r.get("file_path") or "")
+        ][:most]
+        if not episode:
+            return pictures(answer(where + textless), "backdrops", 30)
+        return pictures(
+            answer(f"{where}season/{episode[0]}/episode/{episode[1]}/images"), "stills", 20
+        ) + pictures(answer(where + textless), "backdrops", 10)
+
+    found = [a for part in together((season,), (tmdb,)) for a in part]
+    return found, not missing
 
 
 def values(entity, key):
