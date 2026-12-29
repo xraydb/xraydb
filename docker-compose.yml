@@ -1,0 +1,12 @@
+services:
+  xray:
+    image: ghcr.io/xraydb/xraydb:1
+    # build: .              # instead of the line above, if you'd rather build it yourself
+    restart: unless-stopped
+    ports: ["8791:8791"]
+    volumes: ["xray:/data"]
+    environment:
+      TMDB_KEY: "your key"   # free from https://www.themoviedb.org/settings/api, for the cast of films
+      SHARE_LISTS: "true"   # shares what it finds and gets what everyone else found; "false" keeps it to yourself
+volumes:
+  xray: {}
