@@ -37,9 +37,9 @@ from limit import Limit, Patience
 from share import Shared
 from spots import CUT, cant_tell, near, plain, together
 from store import Store
-from uses import Uses
+from uses import Uses, nobody
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 # bytes in one question: three pictures fit even with the best quality. The front doors have the same limit
 MOST = 3_000_000
 # so many pictures at the same time, about 350 MB of memory each
@@ -75,6 +75,8 @@ RULES = 3
 AROUND, BESIDE = 5, 4
 # so many homes or servers looked at the same moment, and nobody has to look there any more, except this share
 ENOUGH, AGAIN = 4, 0.1
+# so many seconds after the first home a second one has to say "that's not them", or it counts as the same: whoever tries that out often has two addresses
+LATER = 600
 # in a picture less wide than the first some faces are too small, and with more than the second it finds nobody else
 SMALL, WIDE = 1280, 1600
 UNREAD = 6  # so many casts one home may have looked up at the same time
@@ -296,7 +298,8 @@ class Title:
         self.scenes = {}  # their faces in pictures from the title itself
         self.places, self.number = [], None  # where those pictures are, and TMDB's number of a show
         self.bare = False  # these are the numbers of a show, but which episode?
-        self.wrong = []  # [(name, numbers of a face, homes that said so, second)]: that's not them
+        # [[name, numbers of a face, {home that said so: when}, second]]: that's not them
+        self.wrong = []
         # IMDb's number of the film or the whole show, and by language whom somebody plays in real life
         self.story, self.real = None, {}
         # the roles only help with the subtitles: they come from somebody's app, so nobody else sees them
@@ -937,7 +940,7 @@ def advice(title, body, img=None, nothing=False, missing=False):
     return dict(hint=" ".join(said.values()), trouble=[w for w in said if w]) if said else {}
 
 
-def tell_cast(body, asker):
+def tell_cast(body, asker, app):
     now = body.get("now") is True
     title = title_for(body, now, asker)
     if now:
@@ -1086,20 +1089,24 @@ def faces_in(text, img):
     with turn(person=True) as reader:
         found = reader.everybody(img)
     with read_lock:
-        read[key] = now, found, set()
+        read[key] = now, found, {}
         read.move_to_end(key)
         while len(read) > 300:
             read.popitem(last=False)
     return found
 
 
-def is_new(text, *whose):
-    """Whether this picture isn't counted yet for this title, app and home: it often comes more than once, see faces_in()."""
+def counted(text, title, why, app, home):
+    """(what this picture counted as until now for this title, app and home, None if it's new, what it counts as from now on), see uses.nobody(). It often comes more than once, see
+    faces_in(). Then the last answer counts, because by then the app has sent the rest of the scene, but whoever was found stays found.
+    """
     with read_lock:
-        counted = read.get(hashlib.sha256(text.encode()).digest(), (0, 0, set()))[2]
-        new = whose not in counted
-        counted.add(whose)
-        return new
+        seen, _, there = read.get(hashlib.sha256(text.encode()).digest(), (0, 0, {}))
+        whose = title, app, home
+        before = there.get(whose) if seen // DAY == time.time() // DAY else None
+        if before != "":
+            there[whose] = why
+        return before, there[whose]
 
 
 def pictures_of(body):
@@ -1196,14 +1203,19 @@ def claim(title, names, numbers, at, length, asker, box=None):
     return token
 
 
+def agreed(homes):
+    """Whether two homes said so, see LATER. homes: {home: when it said so, by a clock that nobody sets}."""
+    return max(homes.values()) - min(homes.values()) >= LATER
+
+
 def take_back(title, token, asker):
     """Somebody says that's not them. For that home the face isn't called that again as long as we know the title, and as soon as a second home says so, it counts for all
-    others too: then the name leaves the list around there, however many looks agreed on it, because every server makes the same mistake with the same face.
-    """
+    others too, see agreed(): then the name leaves the list around there, however many looks agreed on it, because every server makes the same mistake with the same face.
+    How many names that were."""
     with read_lock:
         said = claims.pop(token, None) if isinstance(token, str) else None
     if not said or said[0] != title.key:
-        return
+        return 0
     _, names, numbers, at, length, _ = said
     # without a face, for a name from the list, only the place counts
     alike = lambda v, s: (
@@ -1214,15 +1226,21 @@ def take_back(title, token, asker):
     for name in names:
         with title.pen:
             there = next((w for w in title.wrong if w[0] == name and alike(w[1], w[3])), None)
+            # a new one, because others may be reading the old one
             if there:
-                there[2].add(asker)
+                there[2] = {asker: time.monotonic(), **there[2]}
             elif len(title.wrong) < 500:
-                there = name, numbers, {asker}, at
+                there = [name, numbers, {asker: time.monotonic()}, at]
                 title.wrong.append(there)
-        print(f"reported: a wrong name, by {len(there[2]) if there else 0} homes", flush=True)
-        if there and len(there[2]) > 1 and title.shared and at is not None and length:
+        everybody = bool(there) and agreed(there[2])
+        print(
+            f"reported: a wrong name, by {len(there[2]) if there else 0} homes{', so for everybody' if everybody else ''}",
+            flush=True,
+        )
+        if everybody and title.shared and at is not None and length:
             for l, s, seen, left in store.spots.strike(title.shared, round(length), at, name, AROUND):
                 common.tell(title.shared, [l, s, max(seen, 1), left, [], True])
+    return len(names)
 
 
 def wrong_for(title, asker, at):
@@ -1231,7 +1249,7 @@ def wrong_for(title, asker, at):
     return [
         (n, v)
         for n, v, homes, s in title.wrong
-        if (asker in homes or len(homes) > 1)
+        if (asker in homes or agreed(homes))
         and (v is not None or None not in (s, at) and abs(s - at) <= AROUND)
     ]
 
@@ -1257,7 +1275,7 @@ def told(title, body, said):
     }
 
 
-def tell_who(body, asker):
+def tell_who(body, asker, app):
     t = time.time()
     key, old, (shots, tried) = body.get("title"), "title" in body, pictures_of(body)
     shown, soon = bool(shots), not old or body.get("soon") is True
@@ -1274,7 +1292,8 @@ def tell_who(body, asker):
     marked = not old or body.get("maybe") is True
     if body.get("report"):
         title.who.wait(8)
-        take_back(title, body["report"], asker)
+        wrong = take_back(title, body["report"], asker)
+        app and uses.trouble(app, *["names reported as wrong"] * wrong)
     if not shown:
         return told(
             title,
@@ -1365,6 +1384,12 @@ def tell_who(body, asker):
     )
     if title.shared and second is not None and length:
         remember(title, round(length), round(second, 2), people, len(found), asker)
+    # for uses.nobody()
+    taken = (
+        not any(p["sure"] for p in people)
+        and bool(wrong_for(title, asker, second))
+        and any(p["sure"] for p in faces.name(found, title.known, title.said, img.shape[1], title.scenes))
+    )
     # with a title as before 1.3, when apps decided that themselves
     more = not title.ready.is_set() and (old or sum(p["sure"] for p in people) < len(found))
     said = dict(
@@ -1375,6 +1400,7 @@ def tell_who(body, asker):
         tmdb=title.tmdb,
         voices=title.only_heard(),
         counts=(text, title.key),
+        taken=taken,
         **advice(title, body, img),
     )
     if not marked:
@@ -1628,15 +1654,24 @@ class Handler(BaseHTTPRequestHandler):
                     "not an object",
                     'The question has to look like {"ids": {"Imdb": "tt0120737"}, "at": 300, "length": 10700}.',
                 )
-            said = tell(body, self.home())
+            said = tell(body, self.home(), self.app)
             if isinstance(said, dict):
                 # counts: which picture that was
-                trouble, counts = said.pop("trouble", []), said.pop("counts", None)
-                if self.app and not said["more"] and (not counts or is_new(*counts, self.app, self.home())):
-                    uses.trouble(self.app, *trouble)
-                    "faces" in said and uses.looked(
-                        self.app, any(p["sure"] and "box" in p for p in said["people"])
+                trouble, counts, taken = (
+                    said.pop("trouble", []),
+                    said.pop("counts", None),
+                    said.pop("taken", False),
+                )
+                if self.app and not said["more"]:
+                    before, why = (
+                        counted(*counts, nobody(said, taken), self.app, self.home())
+                        if counts
+                        else (None, None)
                     )
+                    if before is None:
+                        uses.trouble(self.app, *trouble)
+                    if counts:
+                        uses.looked(self.app, why, before)
             self.answer(*(said if isinstance(said, tuple) else (said,)))
         except Wrong as e:
             self.app and uses.trouble(self.app, f"refused: {e}")

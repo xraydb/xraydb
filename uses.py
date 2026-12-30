@@ -1,4 +1,4 @@
-"""How many homes use which app (KEY can have one key for each), and what goes wrong in it, such as black pictures. The homes are only in memory, scrambled, and
+"""How many homes use which app (KEY can have one key for each), why nobody was found in some of its pictures, and what goes wrong in it, such as small ones. The homes are only in memory, scrambled, and
 gone the next day; the file only gets the numbers. To see them:  docker compose exec xray python uses.py  or /health with the key of the app; the first key in KEY sees all of them.
 """
 
@@ -6,11 +6,29 @@ import collections, hashlib, os, secrets, sqlite3, threading, time
 
 TABLE = "CREATE TABLE IF NOT EXISTS apps(name TEXT NOT NULL, day INT NOT NULL, homes INT NOT NULL, questions INT NOT NULL, PRIMARY KEY(name, day)) WITHOUT ROWID;\
     CREATE TABLE IF NOT EXISTS app_pictures(name TEXT NOT NULL, day INT NOT NULL, pictures INT NOT NULL, found INT NOT NULL, PRIMARY KEY(name, day)) WITHOUT ROWID;\
+    CREATE TABLE IF NOT EXISTS app_nobody(name TEXT NOT NULL, day INT NOT NULL, why TEXT NOT NULL, pictures INT NOT NULL, PRIMARY KEY(name, day, why)) WITHOUT ROWID;\
     CREATE TABLE IF NOT EXISTS app_trouble(name TEXT NOT NULL, day INT NOT NULL, what TEXT NOT NULL, times INT NOT NULL, PRIMARY KEY(name, day, what)) WITHOUT ROWID;"
 TROUBLE = (
     "SELECT name, what, SUM(times) FROM app_trouble WHERE day > ? GROUP BY name, what ORDER BY 3 DESC, 2"
 )
+NOBODY = "SELECT name, why, SUM(pictures) FROM app_nobody WHERE day > ? GROUP BY name, why HAVING SUM(pictures) > 0 ORDER BY 3 DESC, 2"
 KEEP, WEEK = 400, 7  # days
+
+
+def nobody(said, taken):
+    """Why nobody in a paused picture has a sure name, in a few words, or "" if somebody has. said: what /look answers. taken: somebody would have one if it hadn't been reported."""
+    if any(p["sure"] and "box" in p for p in said["people"]):
+        return ""
+    reasons = {
+        "a black picture": said.get("empty"),
+        "a cartoon": said["voices"],
+        "no face in it": not said["faces"],
+        "no photos of the cast": not said["known"],
+        "the name was reported before": taken,
+        "only names from close by": said.get("around"),
+        "only a question mark": said.get("maybe"),
+    }
+    return next((why for why, so in reasons.items() if so), "a face it doesn't know")
 
 
 class Uses:
@@ -19,10 +37,9 @@ class Uses:
         self.new(0)
 
     def new(self, day):
-        self.day, self.homes, self.asked, self.pictures, self.found, self.wrong, self.salt = (
+        self.day, self.homes, self.asked, self.looks, self.wrong, self.salt = (
             day,
             collections.defaultdict(set),
-            collections.Counter(),
             collections.Counter(),
             collections.Counter(),
             collections.Counter(),
@@ -38,10 +55,12 @@ class Uses:
             self.homes[app].add(hashlib.sha256(self.salt + home.encode()).digest()[:8])
             self.asked[app] += 1
 
-    def looked(self, app, found):
+    def looked(self, app, why, before=None):
+        """A paused picture, and why nobody in it was found, see nobody(). before: what it counted as until now, if it isn't new."""
         with self.lock:
-            self.pictures[app] += 1
-            self.found[app] += bool(found)
+            self.looks[app, why] += 1
+            if before is not None:
+                self.looks[app, before] -= 1
 
     def trouble(self, app, *what):
         """What went wrong with a question or a picture, in a few words. They are always the server's own, never something out of the question."""
@@ -57,14 +76,23 @@ class Uses:
                 len(homes),
                 self.asked[app],
             )
-        for app, n in self.pictures.items():
+        for app in {a for a, _ in self.looks}:
+            n = {why: times for (a, why), times in self.looks.items() if a == app}
             self.ask(
                 "INSERT INTO app_pictures VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET pictures = pictures + excluded.pictures, found = found + excluded.found",
                 app,
                 self.day,
-                n,
-                self.found[app],
+                sum(n.values()),
+                n.pop("", 0),
             )
+            for why, times in n.items():
+                self.ask(
+                    "INSERT INTO app_nobody VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET pictures = pictures + excluded.pictures",
+                    app,
+                    self.day,
+                    why,
+                    times,
+                )
         for (app, what), n in self.wrong.items():
             self.ask(
                 "INSERT INTO app_trouble VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET times = times + excluded.times",
@@ -75,15 +103,14 @@ class Uses:
             )
         # they are in the file now, so nothing is lost or counted twice after a restart. The homes are scrambled anew then, so there the higher number stays
         self.asked.clear()
-        self.pictures.clear()
-        self.found.clear()
+        self.looks.clear()
         self.wrong.clear()
-        for table in ("apps", "app_pictures", "app_trouble"):
+        for table in ("apps", "app_pictures", "app_nobody", "app_trouble"):
             self.ask(f"DELETE FROM {table} WHERE day < ?", self.day - KEEP)
 
     def told(self, app=None):
-        """{app: {today: {homes, pictures, found}, week: {pictures, found, trouble: {what: how often}}, all: {pictures, found}}}, of all or of one. found:
-        pictures with somebody in them we know. trouble is only there if something went wrong in the last seven days.
+        """{app: {today: {homes, pictures, found, nobody: {why: pictures}}, week: {pictures, found, nobody, trouble: {what: how often}}, all: {pictures, found}}}, of all or of one. found:
+        pictures with somebody in them we know. nobody: why there was none in the others. That and trouble, of the last seven days, are only there if there is something.
         """
         today = int(time.time() // 86400)
         with self.lock:
@@ -96,13 +123,18 @@ class Uses:
             today - WEEK,
             today - WEEK,
         )
-        wrong = collections.defaultdict(dict)
-        for name, what, times in self.ask(TROUBLE, today - WEEK):
-            wrong[name][what] = times
+        now, week = collections.defaultdict(dict), collections.defaultdict(dict)
+        for more, what, sql, day in (
+            (now, "nobody", NOBODY, today - 1),
+            (week, "nobody", NOBODY, today - WEEK),
+            (week, "trouble", TROUBLE, today - WEEK),
+        ):
+            for name, why, times in self.ask(sql, day):
+                more[name].setdefault(what, {})[why] = times
         return {
             name: dict(
-                today=dict(homes=homes, pictures=pictures, found=found),
-                week=dict(pictures=lately, found=seen, **({"trouble": wrong[name]} if name in wrong else {})),
+                today=dict(homes=homes, pictures=pictures, found=found, **now.get(name, {})),
+                week=dict(pictures=lately, found=seen, **week.get(name, {})),
                 all=dict(pictures=every, found=known),
             )
             for name, homes, pictures, found, every, known, lately, seen in rows
@@ -127,7 +159,8 @@ if __name__ == "__main__":
             time.strftime("%Y-%m-%d", time.gmtime(day * 86400)),
             f"{homes:>7} homes {questions:>8} questions {pictures:>8} pictures, {found} with somebody we know  {name}",
         )
-    for name, what, times in db.execute(TROUBLE, (int(time.time() // 86400) - WEEK,)):
-        print(f"in the last {WEEK} days, {name}: {times} x {what}")
+    for sql, start in ((NOBODY, "nobody found, "), (TROUBLE, "")):
+        for name, what, times in db.execute(sql, (int(time.time() // 86400) - WEEK,)):
+            print(f"in the last {WEEK} days, {name}: {times} x {start}{what}")
     if not rows:
         print("nobody yet, or KEY is empty (the numbers come every five minutes)")

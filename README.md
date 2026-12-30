@@ -185,7 +185,7 @@ The same answer also has the raw data. An app that uses it has to be updated for
 | `tmdb` | `true` if some of it is from TMDB. Then your app has to say so, see [Rules](#rules). |
 | `voices` | `true` for cartoons: nobody to see |
 
-If somebody says that's not them, send the same request again with their `report`. For that home, X-Ray doesn't give that face this name any more. If a second home says so, it counts for everybody.
+If somebody says that's not them, send the same request again with their `report`. For that home, X-Ray doesn't give that face this name any more. If a second home says so at least ten minutes later, it counts for everybody. It's just as real while you're testing: if you report a right name, you won't see it in that title again until two days after it was last watched.
 
 ### Taking the picture
 
@@ -282,7 +282,7 @@ Without it nothing changes, so every app decides for itself. With it, the card o
 You can run one server for everybody who uses your app. It has to be reachable from outside then:
 
 1. Put it behind https with a proxy such as Caddy, nginx or Traefik.
-2. Set `KEY`. The address for your app is `https://xray.example.com/api/KEY` then, and without the key nobody gets an answer. If several apps use your server, give each its own: `KEY: "My Player: key-one, Other App: key-two"`. Open `/health` with the first key to see how many homes, pictures and finds came from each app, and under `trouble` what went wrong there in the last seven days, such as black or small pictures. With another key you only see that app's own numbers.
+2. Set `KEY`. The address for your app is `https://xray.example.com/api/KEY` then, and without the key nobody gets an answer. If several apps use your server, give each its own: `KEY: "My Player: key-one, Other App: key-two"`. Open `/health` with the first key to see how many homes, pictures and finds came from each app, under `nobody` why nobody was found in the other pictures, and under `trouble` what went wrong in the last seven days, such as black or small pictures. With another key you only see that app's own numbers.
 3. Set `PROXY_HEADER` to the header in which your proxy says who is asking, usually `X-Forwarded-For`. Each home may ask 60 times a minute. One pause takes about three requests, and up to ten in a title nobody watched yet.
 4. Make sure nobody gets around the proxy: write `ports: ["127.0.0.1:8791:8791"]` if it runs on the same machine.
 
