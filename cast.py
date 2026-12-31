@@ -236,10 +236,11 @@ def subtitles(imdb, season=None, episode=None):
         return []
 
 
-def show(ids, season, episode):
+def show(ids, season, episode, about=None):
     """(which episode this is for everybody, its IMDb number, [{name, role, photos: [addresses], face: address, voice, here}], whether the numbers fit). Who
     only lends their voice has a face to show, but no photos to compare with. here: listed for this very episode, not only for the show. If the numbers
     don't fit, TVmaze has no show with them or one with another IMDb number: they may be those of the episode itself, see show_of().
+    about: a dict that gets what else TVmaze says on the way: type, language, genres, name, premiered, aired for the day the episode ran, and drawn, see drawings_in() (anime.py).
     """
     found, imdb, fits = None, ids.get("Imdb"), False
     for key, name in (("Tvdb", "thetvdb"), ("Imdb", "imdb")):
@@ -253,14 +254,23 @@ def show(ids, season, episode):
                 found, theirs = int(hit["id"]), (hit.get("externals") or {}).get("imdb")
                 fits = not (imdb and theirs) or imdb == theirs
                 imdb = imdb or theirs
+                if about is not None:
+                    about.update(
+                        type=hit.get("type"),
+                        language=hit.get("language"),
+                        genres=hit.get("genres") or [],
+                        name=hit.get("name"),
+                        premiered=hit.get("premiered") or "",
+                    )
     if not found:
         return None, imdb, [], False
 
     def guests():
         try:
-            return ask(
-                f"{MAZE}/episodes/{int(ask(f'{MAZE}/shows/{found}/episodebynumber?season={season}&number={episode}')['id'])}/guestcast"
-            )
+            this = ask(f"{MAZE}/shows/{found}/episodebynumber?season={season}&number={episode}")
+            if about is not None:
+                about["aired"] = this.get("airdate") or ""
+            return ask(f"{MAZE}/episodes/{int(this['id'])}/guestcast")
         except urllib.error.HTTPError as e:
             if e.code != 404:
                 raise
@@ -268,6 +278,8 @@ def show(ids, season, episode):
 
     rows, own = together((ask, f"{MAZE}/shows/{found}/cast"), (guests,))
     people = {}
+    if about is not None:
+        about["drawn"] = drawings_in(rows + own)
     for r in own + rows:
         p = people.setdefault(
             r["person"]["name"],
@@ -292,6 +304,15 @@ def show(ids, season, episode):
     for p in people.values():
         p["photos"] = [] if p["voice"] else [a for a in p["photos"] if shared[a] == 1]
     return f"maze{found}:{season}:{episode}", imdb, list(people.values()), fits
+
+
+def drawings_in(rows):
+    """{a character's name: the address of TVmaze's picture} of a cast: those of a cartoon are mostly taken from it."""
+    return {
+        r["character"]["name"]: r["character"]["image"]["original"]
+        for r in rows
+        if (r["character"].get("image") or {}).get("original") and r["character"].get("name")
+    }
 
 
 def portrait(name, store, back=False):

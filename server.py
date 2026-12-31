@@ -1,7 +1,7 @@
 """X-Ray server: gets one small picture of a paused video from an app and answers with the names of the people in it.
 
-    POST /look  {ids, season, episode, at, length, pictures, people, roles, real, language}  ->  {heading, cards, credit, next, hint; people: [{name, role, photo, ids, real, chance, sure, size, box}], maybe, around, faces, known, empty, more, tmdb, voices}
-    POST /cast  {ids, season, episode, length, people, roles, now, real, language}  ->  {title, people: [{name, role, photo, ids, real}], spots: [[length, second, [names], homes]], more, tmdb, voices, hint}
+    POST /look  {ids, season, episode, at, length, pictures, people, roles, real, language, audio}  ->  {heading, cards, credit, next, hint; people: [{name, role, photo, ids, real, chance, sure, size, box, characters}], maybe, around, faces, known, empty, more, tmdb, voices, anime, voice, again}
+    POST /cast  {ids, season, episode, length, people, roles, now, real, language}  ->  {title, people: [{name, role, photo, ids, real}], spots: [[length, second, [names], homes]], more, tmdb, voices, anime, hint}
 
 An app only needs /look and shows its cards, see cards.py. pictures: [{at, image}], none at first: then the answer tells who was found around that second before.
 next says what the app does now: wait so many seconds, add the pictures from these seconds, so wide, and ask again. Without next it's done. So all rules about that are
@@ -21,6 +21,11 @@ left, top, width and height in thousandths. empty: there is nothing to see in th
 ids: somebody's number at TMDB. hint: what would help, for whoever writes the app.
 real: only if the app asks for it with "real": true, and only for a part that is somebody who lived: {name, about, born, photo, by, page,
 ending: {about, died}} in that language. ending gives the end away, so it is for after the film.
+anime: only with ANIME=1 (anime.py, drawn.py), an anime: the people are still the actors, and each has characters: [{id, name, picture, box, report}], the drawn ones
+they speak in this picture. picture is on this server. A character nobody speaks is there under its own name. voices is true as in every cartoon, so apps that don't
+know anime show the actors. voice: the language of those voices, the one of audio (en, eng, English) if AniList has it, else the one the anime was made in. more:
+ask again with the same picture, in again seconds (with ids: next says so): a face there has no name yet, and the characters' own pictures aren't all read. The first
+time anybody watches that anime here that takes a few seconds for the main ones, and up to a minute for all of them. Nothing of an anime goes onto the lists.
 
 It only compares with the cast of that one title: with their photos, and with their faces in pictures from the title itself, which it finds with those
 photos. The picture somebody sends is thrown away as soon as the faces are read. Only in memory, the numbers of those faces stay for two minutes and the
@@ -28,18 +33,18 @@ cut-out of a doubtful one for ten (doubt.py). Nothing about who asked is kept or
 cast are read when somebody presses X-Ray, are only in memory, and gone two days after somebody last watched the title. What is saved is in store.py and spots.py. All settings are at the top of this file, in share.py and in cast.py.
 """
 
-import base64, collections, contextlib, hashlib, ipaddress, itertools, json, os, queue, random, re, signal, threading, time
+import base64, collections, contextlib, hashlib, importlib.util, ipaddress, itertools, json, os, queue, random, re, signal, threading, time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import cv2, numpy as np
-import cards, cast as casts, doubt, faces
+import anime, cards, cast as casts, doubt, drawn, faces
 from limit import Limit, Patience
 from share import Shared
 from spots import CUT, cant_tell, near, plain, together
 from store import Store
 from uses import Uses, nobody
 
-VERSION = "1.3.1"
+VERSION = "1.5.1"
 # bytes in one question: three pictures fit even with the best quality. The front doors have the same limit
 MOST = 3_000_000
 # so many pictures at the same time, about 350 MB of memory each
@@ -50,6 +55,30 @@ THREADS = int(os.environ.get("THREADS", "2"))
 ROOM = int(os.environ.get("ROOM", "48"))
 # so many casts an hour are read as soon as a video starts, before anybody presses
 AHEAD = int(os.environ.get("AHEAD", "12"))
+# ANIME=1: an anime shows its characters and who speaks them. That takes the files in models/anime, onnxruntime and so much memory in all (0.7 GB with films and anime at once)
+ANIME, ANIME_NEEDS = anime.ON, 1_000_000_000
+
+
+def no_anime():
+    """What keeps anime from being switched on here, in a few words, or nothing."""
+    if not drawn.there():
+        return "the files in models/anime are missing (python get_models.py anime)"
+    if not importlib.util.find_spec("onnxruntime"):
+        return "onnxruntime is missing (pip install -r requirements-anime.txt)"
+    # what a container may use
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            most = open(path).read().strip()
+        except OSError:
+            continue
+        if most.isdigit() and int(most) < ANIME_NEEDS:
+            return f"this container may use {int(most) // 2**20} MB of memory, with anime the server takes up to {ANIME_NEEDS // 2**20}"
+    return ""
+
+
+if ANIME and no_anime():
+    print("ANIME is left off:", no_anime(), flush=True)
+    ANIME = False
 
 
 def keys_of(text):
@@ -80,6 +109,8 @@ LATER = 600
 # in a picture less wide than the first some faces are too small, and with more than the second it finds nobody else
 SMALL, WIDE = 1280, 1600
 UNREAD = 6  # so many casts one home may have looked up at the same time
+# so many new shows one home may have looked up at AniList at once, and as many again in two minutes: it allows few questions, and they are for everybody
+NEW_ANIME = Limit(4 if PER_HOME.most else 0, 120)
 # behind a proxy: the header it writes the visitor's address into, such as X-Forwarded-For
 PROXY = os.environ.get("PROXY_HEADER", "").strip()
 # web pages that may ask from a browser, such as https://jellyfin.example.com
@@ -110,6 +141,27 @@ album = doubt.Album()  # cut-outs of faces it isn't sure about
 read, read_lock = collections.OrderedDict(), threading.Lock()
 # {report: (title, [names], numbers of the face, second, length, when)} of the last hour: what somebody can say is wrong
 claims = collections.OrderedDict()
+# anime: who asks whether it is one (so desk stays free for the casts), who asks AniList which, who reads the characters' pictures, and those nobody waits for
+gates, sketches, studies, leftovers = (
+    ThreadPoolExecutor(4),
+    ThreadPoolExecutor(2),
+    ThreadPoolExecutor(2),
+    ThreadPoolExecutor(1),
+)
+# anime: if a site didn't answer, it is asked again when somebody presses X-Ray after so many seconds
+ASK_AGAIN = 180
+# anime: those whose characters' pictures aren't all read by both models yet
+unread, unread_lock = [], threading.Lock()
+# anime: so many titles may wait for AniList, so many TVs for a character's picture that wasn't read yet, and so many of the photo line's eight may be busy with such pictures
+sketching, fetching, reading = (
+    threading.BoundedSemaphore(12),
+    threading.BoundedSemaphore(12),
+    threading.BoundedSemaphore(4),
+)
+# anime: {the address of a character's picture for a card: (the anime as an anime.Drawn, which character)}
+drawn_faces = {}
+# what the models for anime saw in a picture is kept apart from the faces of a filmed one
+DRAWN = "drawn "
 
 
 class Wrong(Exception):
@@ -302,6 +354,11 @@ class Title:
         self.wrong = []
         # IMDb's number of the film or the whole show, and by language whom somebody plays in real life
         self.story, self.real = None, {}
+        self.anime = None  # with ANIME: a Sketch if this may be an anime
+        # with ANIME: whether TVmaze or TMDB call it a cartoon from the East, None if nobody said so yet
+        self.east = None
+        # with ANIME, for an anime: its subtitles until they are counted, and how often they name each character (anime.called)
+        self.texts, self.called = None, None
         # the roles only help with the subtitles: they come from somebody's app, so nobody else sees them
         self.roles = roles or {}
         self.shared = want["ids"].get("Imdb") if self.main else None
@@ -321,7 +378,8 @@ class Title:
                 )
                 self.tmdb, self.story = note.get("tmdb", False), note.get("story")
                 common.of(self.shared)
-                self.number = note.get("number")
+                self.number, self.east = note.get("number"), note.get("east")
+                self.sketch()
                 self.told("", True)
                 self.early(now)
             else:
@@ -346,6 +404,7 @@ class Title:
     def told(self, new, whole=False):
         [e.set() for e in (self.who, self.heard, self.listed)]
         whole and self.whole.set()
+        ANIME and desk.submit(self.count)
         print(
             f"cast: {len(self.people)} people, {len(self.said or {})} looked up in the subtitles, {time.time()-self.start:.1f} s{new}",
             flush=True,
@@ -365,6 +424,7 @@ class Title:
                     story=self.story,
                     number=self.number,
                     rules=RULES,
+                    **(dict(east=self.east) if ANIME else {}),
                 ),
                 7,
             )
@@ -403,7 +463,20 @@ class Title:
                     [dict(p, role=p["role"] or self.roles.get(p["name"], "")) for p in self.people], texts
                 ).items()
             }
+        if ANIME and self.east is not False:
+            self.texts = texts
         self.heard.set()
+
+    def count(self):
+        """For an anime: how often the subtitles name each character, as soon as both are known, who is in it and what is said."""
+        state = self.anime and self.anime.drawn
+        if not state or not self.heard.is_set():
+            return
+        try:
+            self.called = anime.called(self, state, store)
+        except Exception as e:
+            print("anime: no subtitles:", type(e).__name__, str(e)[:80], flush=True)
+        self.texts = None
 
     def own(self, ids, episode=None):
         """The numbers of the show, with season and episode, if the app sent those of the episode itself."""
@@ -417,8 +490,9 @@ class Title:
         imdb = ids.get("Imdb")
         texts = desk.submit(casts.subtitles, imdb, *episode) if imdb else None
         more = desk.submit(casts.credits, ids, episode) if casts.KEY else None
+        about = {} if ANIME else None
         try:
-            self.shared, found, people, fits = casts.show(ids, *episode)
+            self.shared, found, people, fits = casts.show(ids, *episode, about)
         except Exception as e:
             if not more:
                 raise
@@ -444,6 +518,7 @@ class Title:
         common.of(self.shared)
         self.ask_names()
         self.voices = voices_of(self.people)
+        self.sketch(about)
         self.whole.set()
         self.who.set()
         self.lines(texts or found and self.people and desk.submit(casts.subtitles, found, *episode))
@@ -461,7 +536,14 @@ class Title:
             desk.submit(film_of, imdb, None if names else ids) if imdb else None
         )
         self.people = main = [dict(name=n, role="", photos=[], face="", voice=False) for n in names]
+        # whether TMDB calls it a cartoon from the East
+        kind = (
+            gates.submit(store.noted, "titles", "anime kind " + imdb, lambda: anime.film_kind(imdb), 30)
+            if ANIME and casts.KEY and imdb
+            else None
+        )
         self.asked = {p["name"]: desk.submit(self.look_up, p) for p in main[:12]}
+        main and self.sketch(kind)
         main and self.who.set()
         self.early(now)
         if main:
@@ -505,6 +587,7 @@ class Title:
             self.voices = voices_of(main + others)
             self.known = {n: v for n, v in self.known.items() if n not in self.voices}
         self.people = main + others
+        self.sketch(kind)
         self.who.set()
         self.lines(texts)
         self.asked = {
@@ -528,6 +611,32 @@ class Title:
             self.until = time.time() + 900
         else:
             self.keep(imdb)
+
+    def sketch(self, about=None):
+        """With ANIME: finds out in the background whether this is an anime and which (anime.py). It begins as soon as the people are known and before anybody is told
+        so: whoever knows the people also knows whether to wait for that. about: what TVmaze said of the show, or what TMDB will say of the film.
+        """
+        if not ANIME or self.anime is not None:
+            return
+        job = about if isinstance(about, Future) else None
+        try:
+            if job:
+                about = job.result(2)
+            may = anime.known(self, store, about)
+            # TVmaze or TMDB has to say it, and nobody's cast waits long for that
+            if may == anime.ASK:
+                job = gates.submit(anime.gate, self, store)
+                may = job.result(2)
+        # they may still do so, and no look waits for it
+        except TimeoutError:
+            self.anime = Sketch(self, None, False, job)
+            return
+        except Exception as e:
+            self.anime = Sketch.later()
+            return print("no anime:", type(e).__name__, str(e)[:60], flush=True)
+        self.east = may
+        if may is not False:
+            self.anime = Sketch(self, about if about and "aired" in about else None, may is True)
 
     def look_up(self, p, back=False):
         """TVmaze's photo of somebody in a film takes the place of the one from Commons and goes before the one from TMDB: its photos are closer to
@@ -761,6 +870,297 @@ class Title:
                 self.by[name] = photo
 
 
+class Sketch:
+    """Whether a title is an anime and which, asked in the background, away from all other questions: AniList allows few. done: now that is known. drawn: its characters
+    (anime.Drawn), or None if it is none or if nobody answered: then again is when to ask once more. sure: TVmaze or TMDB call it a cartoon from the East, so a look
+    waits for the answer."""
+
+    def __init__(self, title, about=None, sure=True, job=None):
+        """job: TVmaze or TMDB is still being asked whether it is one at all. Until then it takes nobody's place at AniList."""
+        self.done, self.drawn, self.again, self.sure = threading.Event(), None, 0, sure
+        if job:
+            job.add_done_callback(lambda job: self.heard(title))
+        else:
+            self.begin(title, about)
+
+    def heard(self, title):
+        """They answered, or didn't. What they said is noted by now."""
+        try:
+            may = anime.known(title, store)
+        except Exception:
+            may = anime.ASK
+        if may == anime.ASK:
+            self.again = time.time() + ASK_AGAIN
+            return self.done.set()
+        title.east = may
+        if may is False:
+            return self.done.set()
+        self.begin(title, None)
+
+    def begin(self, title, about):
+        # too many at once, from this home or in all
+        if (
+            anime.new(title, store)
+            and not NEW_ANIME.ok(title.asker or "")
+            or not sketching.acquire(blocking=False)
+        ):
+            self.again = time.time() + 60
+            return self.done.set()
+        try:
+            sketches.submit(self.look, title, about)
+        except RuntimeError:
+            sketching.release()
+            self.again = time.time() + 60
+            self.done.set()
+
+    @classmethod
+    def later(cls, seconds=ASK_AGAIN):
+        """One that nobody answered: to be asked again after so many seconds."""
+        self = cls.__new__(cls)
+        self.done, self.drawn, self.again, self.sure = threading.Event(), None, time.time() + seconds, False
+        self.done.set()
+        return self
+
+    def look(self, title, about):
+        t = time.time()
+        try:
+            self.drawn = anime.find(title, store, about)
+            if self.drawn:
+                print(f"anime: {len(self.drawn.people)} characters, {time.time()-t:.1f} s", flush=True)
+                self.more(title, about)
+                warm(self.drawn)
+        except Exception as e:
+            self.again = time.time() + ASK_AGAIN
+            print("no anime:", type(e).__name__, str(e)[:80], flush=True)
+        finally:
+            sketching.release()
+            self.done.set()
+        title.count()
+        if not self.drawn and not self.again:
+            title.texts = None  # it is no anime
+
+    def more(self, title, about):
+        """Where TVmaze has a picture of these characters, too."""
+        if self.drawn.twice:
+            return
+        try:
+            self.drawn.twice = anime.twice(anime.maze_pictures(title, store, about), self.drawn.people)
+        except Exception as e:
+            print("anime: no pictures from TVmaze:", type(e).__name__, str(e)[:80], flush=True)
+
+
+def sketched(title, patience):
+    """The anime a title is, as its characters (anime.Drawn). None if it is none, as far as anybody knows; False if that is still being found out."""
+    search = title.anime
+    if search is None:
+        return None
+    # nobody answered then: once more
+    if search.done.is_set() and search.drawn is None and search.again and search.again < time.time():
+        title.anime = search = (
+            Sketch(title)
+            if title.east
+            else Sketch(title, None, False, gates.submit(anime.gate, title, store))
+        )
+    # for what only Wikidata can tell nobody waits
+    if not search.done.is_set() and (not search.sure or not search.done.wait(max(0, patience))):
+        return False if search.sure else None
+    return search.drawn
+
+
+def warm(state, person=False):
+    """Loads the models for anime and reads the pictures of an anime's characters, if that isn't done or going on: at once if somebody pressed, else only if little is
+    going on, like Title.early()."""
+    now = time.time()
+    with state.lock:
+        if person:
+            state.wanted = now
+            state.waited = state.waited or now
+        if state.begun and not (state.ready.is_set() and state.again and state.again < now):
+            return
+        if not person:
+            if not AHEAD or photos.queue.qsize() or len(ahead) == ahead.maxlen and ahead[0] > now - 3600:
+                return
+            ahead.append(now)
+        # study() knows better in a moment
+        state.begun, state.again, state.waited, state.todo = (
+            now,
+            0,
+            now if person else 0,
+            max(
+                1,
+                min(len(state.people), sum(p["main"] for p in state.people) + drawn.OTHERS) - len(state.own),
+            ),
+        )
+    try:
+        studies.submit(study, state)
+    except RuntimeError:
+        state.begun = 0
+
+
+def study(state):
+    """The pictures of an anime's characters that are needed to compare faces. Then all of them by both models, which finds more, when nobody waits for another anime."""
+    t = time.time()
+    try:
+        reader = drawn.get(THREADS, 120)
+        if reader is None:
+            state.begun = 0
+            return  # the models don't load: the next look tries again
+        state.names(reader)
+        first, more = state.needed()
+        state.todo = sum(n not in state.own for n in first)
+        if first:
+            read_all(state, first, reader, True)
+            state.done(reader, first, False)
+        state.todo, state.spent, state.read = len(more), 0.0, 0
+        state.ready.set()
+        print(
+            f"anime: the tagger knows {len(state.known)} of {len(state.people)} characters by name, the pictures of {len(state.own)} are read, {time.time()-t:.1f} s",
+            flush=True,
+        )
+        with unread_lock:
+            unread.append(state)
+        leftovers.submit(study_more, reader)
+    except Exception as e:
+        state.begun = 0
+        print("anime: no pictures of the characters:", type(e).__name__, str(e)[:80], flush=True)
+
+
+def study_more(reader):
+    """All pictures of an anime's characters by both models: one anime after the other, first the one somebody waits for."""
+    t = time.time()
+    with unread_lock:
+        state = max(unread, key=lambda s: s.hoped)
+    try:
+        places = state.needed()[1]
+        read_all(state, places, reader, False)
+        state.done(reader, places, True)
+        print(
+            f"anime: the pictures of {len(state.own)} characters are read by both models, {time.time()-t:.1f} s",
+            flush=True,
+        )
+    except Exception as e:
+        print("anime: not all pictures of the characters:", type(e).__name__, str(e)[:80], flush=True)
+    finally:
+        state.whole.set()
+        with unread_lock:
+            unread.remove(state)
+
+
+def hoping():
+    """Whether somebody in front of a TV has a face without a name and waits for those pictures: the app asks again every twenty seconds at least. Then they are read without rests."""
+    with unread_lock:
+        return any(s.hoped > time.time() - 30 for s in unread)
+
+
+def read_all(state, places, reader, waited):
+    """The pictures of these characters, as far as they come. waited: somebody may wait for them, so they are read only by CCIP, a few are on their way while one is read, and they go
+    before the extras of other titles. So they do later if somebody hopes for them."""
+    jobs = collections.deque()
+
+    def rest(job):
+        try:
+            job.result()
+        except Exception as e:
+            print("a character's picture failed:", type(e).__name__, str(e)[-80:].strip(), flush=True)
+        state.todo = max(0, state.todo - 1)
+
+    for i, n in enumerate(
+        [n for n in places if n not in state.own or not waited and state.own[n].shape[1] == drawn.CCIP]
+    ):
+        rush = hoping() if not waited else state.wanted > time.time() - 120
+        many = waited or rush
+        if many:
+            reading.acquire()
+        jobs.append(
+            photos.add(
+                (100 if waited and rush else 900 if rush else 3000) + i, learn_drawn, state, n, reader, waited
+            )
+        )
+        if many:
+            jobs[-1].add_done_callback(lambda job: reading.release())
+        while len(jobs) >= (4 if many else 1):
+            rest(jobs.popleft())
+    while jobs:
+        rest(jobs.popleft())
+
+
+def own_picture(state, n, patience, back=False, twice=False):
+    """A character's own picture from AniList, or the one TVmaze has (twice), no longer than 640 pixels, or an error."""
+    kept = state.raw.get((n, twice))
+    raw = (
+        kept[0]
+        if kept
+        else casts.get(state.twice[n] if twice else state.people[n]["picture"], patience, back)
+    )
+    w, h = drawn.size(raw)
+    if not (32 <= w <= 4000 and 32 <= h <= 4000) or (img := drawn.unpacked(raw)) is None:
+        raise ValueError("not a picture")
+    return drawn.small(img, widest=False), raw
+
+
+def learn_drawn(state, n, reader, waited=True):
+    """One character's own pictures: as numbers to compare faces with, and a small square of AniList's for the card. waited: only by CCIP, and the files stay until they are read by
+    both models. If nobody waits for it, it takes one processor core on average: the models use all of THREADS, so it rests after each one.
+    """
+    both, rush, parts, square, took = (
+        not waited,
+        state.wanted > time.time() - 120 if waited else hoping(),
+        [],
+        None,
+        0.0,
+    )
+    for twice in (False, True)[: 1 + (n in state.twice)]:
+        try:
+            img, raw = own_picture(state, n, 20, not rush, twice)
+            before = state.raw.get((n, twice))
+        except Exception:
+            if not twice:
+                raise
+            continue  # TVmaze's only makes it better
+        t = time.time()
+        with turn():
+            began = time.time()
+            numbers, face, seen = reader.own(img, both, before and before[1])
+            took += time.time() - began
+        parts.append(numbers)
+        square = square or drawn.card(img, face)
+        if waited:
+            state.raw[n, twice] = raw, seen
+        if not rush:
+            time.sleep((time.time() - t) * max(0, THREADS - 1))
+    state.learned(n, np.concatenate(parts), square, took)
+
+
+def face_of(state, n):
+    """Where an app gets a character's picture for a card: on this server, so no TV ever asks AniList, at an address nobody can guess."""
+    token = hashlib.sha256(SALT + f"drawn {state.number} {state.people[n]['id']}".encode()).hexdigest()[:32]
+    drawn_faces[token] = state, n
+    return "/look?face=" + token
+
+
+def drawn_face(token):
+    """That picture, or None. If the character's own wasn't read yet, it is fetched now. Only so many TVs may wait for that, and one that didn't come isn't asked for again for
+    five minutes: so a slow AniList can't hold up the answers for films."""
+    state, n = drawn_faces.get(token, (None, None))
+    if state is None:
+        return None
+    if (
+        n not in state.shown
+        and state.missed.get(n, 0) < time.time() - 300
+        and fetching.acquire(blocking=False)
+    ):
+        try:
+            img, _ = own_picture(state, n, 10)
+            reader = drawn.reader
+            n in state.shown or state.learned(n, None, drawn.card(img, reader and reader.biggest(img)[1]))
+        except Exception as e:
+            state.missed[n] = time.time()
+            print("a character's picture failed:", type(e).__name__, flush=True)
+        finally:
+            fetching.release()
+    return state.shown.get(n)
+
+
 def find(key, want=None, now=False, roles=None, asker=None):
     """The title with this key, read now if we don't have it. None if we don't have it and don't know what it is."""
     with titles_lock:
@@ -907,8 +1307,39 @@ def person(p, real, **more):
 when = lambda body: (number(body.get("at"), 0, 86400), number(body.get("length"), 60, 86400))
 
 
-def advice(title, body, img=None, nothing=False, missing=False):
-    """{hint: what would help to find more people, trouble: the same in a few words, which do_POST takes out for uses.py}, or nothing if all is well."""
+def unusable(body):
+    """What is wrong with at and length, in a few words: ["length: missing"]. So whoever writes the app knows where to look, and the numbers themselves are written down nowhere."""
+    out = []
+    for name, good in zip(("at", "length"), when(body)):
+        v = body.get(name)
+        if good is None:
+            out.append(
+                f"{name}: "
+                + (
+                    "missing"
+                    if v is None
+                    else (
+                        "a text"
+                        if isinstance(v, str)
+                        else (
+                            "not a number"
+                            if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v
+                            else (
+                                "more than a day, perhaps in milliseconds"
+                                if v > 86400
+                                else "below zero" if v < 0 else "less than a minute"
+                            )
+                        )
+                    )
+                )
+            )
+    return out
+
+
+def advice(title, body, img=None, nothing=False, missing=False, anime=False, dark=False, off=0, alone=False):
+    """{hint: what would help to find more people, trouble: the same in a few words, which do_POST takes out for uses.py}, or nothing if all is well. anime: its
+    characters are found in a small picture and never go onto a list. dark: nearly all of it is black. off: how many seconds after the pause the picture is from. alone: the
+    app couldn't take those from close by."""
     said = {}
     if title.failed:
         said[""] = "TVmaze, TMDB or Wikidata doesn't answer right now. Ask again in a minute."
@@ -916,6 +1347,8 @@ def advice(title, body, img=None, nothing=False, missing=False):
         said["shows without season and episode"] = (
             "These are the numbers of a show, so send season and episode too."
         )
+    elif anime:
+        pass
     elif title.whole.is_set() and not title.people:
         said["titles nobody knows"] = (
             "Nobody knows who plays in this. For an episode, send the numbers of the show, with season and episode."
@@ -926,18 +1359,37 @@ def advice(title, body, img=None, nothing=False, missing=False):
             "None of the pictures had an image. If that happens with every video, look at how your app takes them. Copy-protected ones don't give any."
         )
     if nothing:
-        said["black pictures"] = (
-            "There is nothing to see in this picture, as with copy-protected video. people are those whom others found there."
+        said["black pictures"] = "There is nothing to see in this picture, as with copy-protected video." + (
+            "" if anime else " people are those whom others found there."
         )
-    elif img is not None and img.shape[1] < SMALL:
+    elif img is not None and img.shape[1] < SMALL and not anime:
         said[f"pictures under {SMALL} pixels wide"] = (
             f"This picture is only {img.shape[1]} pixels wide. With {WIDE} it finds more people."
         )
-    if img is not None and None in when(body):
-        said["pictures without at or length"] = (
-            "Send at and length too, both in seconds. Then whoever pauses there next sees these names at once."
+    if dark:
+        said["mostly black pictures"] = (
+            "This picture is nearly all black. If the video isn't, your app takes the screen without the video in it."
         )
-    return dict(hint=" ".join(said.values()), trouble=[w for w in said if w]) if said else {}
+    if abs(off) > 1:
+        said["paused pictures from another second"] = (
+            f"This picture is from {abs(off):.1f} seconds {'after' if off > 0 else 'before'} the pause, so it can show somebody else. The one on the screen is best."
+        )
+    if alone:
+        said["pauses without the pictures from close by"] = (
+            "The pictures from a few seconds before and after had no image. Whoever looks away in the paused one is mostly found there."
+        )
+    if img is not None and None in when(body) and not anime:
+        said.update(
+            {
+                "pictures without at or length": f"Send at and length too, both in seconds ({', '.join(unusable(body))}). Then whoever pauses there next sees these names at once.",
+                **dict.fromkeys(unusable(body), ""),
+            }
+        )
+    if anime and img is not None and when(body)[0] is None:
+        said["anime pictures without at"] = (
+            "Send at too, in seconds: without it nobody can say that a name is wrong."
+        )
+    return dict(hint=" ".join(filter(None, said.values())), trouble=[w for w in said if w]) if said else {}
 
 
 def tell_cast(body, asker, app):
@@ -949,14 +1401,20 @@ def tell_cast(body, asker, app):
     else:
         title.listed.wait(max(0.1, title.start + 3 - time.time()) if title.main else 20)
     spots, real = spots_of(title, when(body)[1]), real_people(title, body)
+    state = sketched(title, 3) if ANIME and title.who.is_set() else None
+    # an anime: its characters are found in the picture itself, never on a list
+    if state:
+        warm(state, now)
+        spots = []
     return dict(
         title=title.key,
         people=[person(p, real) for p in title.people],
         spots=[s[:4] for s in spots],
         more=not title.whole.is_set(),
         tmdb=title.tmdb,
-        voices=title.only_heard(),
-        **advice(title, body),
+        voices=title.only_heard() or bool(state),
+        **(dict(anime=True) if state else {}),
+        **advice(title, body, anime=bool(state)),
     )
 
 
@@ -1026,6 +1484,15 @@ def empty(img):
     return (parts.std(1) < 1).mean() > 0.85
 
 
+def black(img):
+    """How much of a picture is black. Of 35 real pauses without a face the darkest had half of it, a screen without its video has nine tenths."""
+    return float(
+        (
+            cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA) < 8
+        ).mean()
+    )
+
+
 def remember(title, length, at, people, seen, asker):
     """Puts a look into our list and, if we share, into the common one. It also corrects what others found there."""
     sure, maybe, full = (
@@ -1060,9 +1527,9 @@ def scene_of(title, at, length, asker, but=0):
     return out
 
 
-def around(title, body, asker):
-    """What /look says without looking."""
-    title.who.wait(1 if "title" not in body and body.get("at") is not None else 8)
+def around(title, body, asker, waited=False):
+    """What /look says without looking. waited: the cast was already waited for."""
+    waited or title.who.wait(1 if "title" not in body and body.get("at") is not None else 8)
     cast, real = {p["name"]: p for p in title.people}, real_people(title, body)
     old = "title" in body
     length = when(body)[1]
@@ -1096,9 +1563,9 @@ def faces_in(text, img):
     return found
 
 
-def counted(text, title, why, app, home):
-    """(what this picture counted as until now for this title, app and home, None if it's new, what it counts as from now on), see uses.nobody(). It often comes more than once, see
-    faces_in(). Then the last answer counts, because by then the app has sent the rest of the scene, but whoever was found stays found.
+def counted(text, title, why, app, home, trouble=()):
+    """(what this picture counted as until now for this title, app and home, None if it's new, what it counts as from now on, which of this trouble it didn't have yet), see
+    uses.nobody(). It often comes more than once, see faces_in(). Then the last answer counts, because by then the app has sent the rest of the scene, but whoever was found stays found.
     """
     with read_lock:
         seen, _, there = read.get(hashlib.sha256(text.encode()).digest(), (0, 0, {}))
@@ -1106,7 +1573,10 @@ def counted(text, title, why, app, home):
         before = there.get(whose) if seen // DAY == time.time() // DAY else None
         if before != "":
             there[whose] = why
-        return before, there[whose]
+        had = there.setdefault((*whose, "trouble"), set()) if before is not None else set()
+        new = [w for w in trouble if w not in had]
+        there[*whose, "trouble"] = had | set(new)
+        return before, there[whose], new
 
 
 def pictures_of(body):
@@ -1152,13 +1622,12 @@ def what_next(title, body, said, tried):
         return out
     if not tried:
         return out if at is None or enough(title, at, length) else dict(pictures=[at], width=WIDE)
-    # the rest of the scene, unless somebody looked there before
-    if tried == 1 and at is not None and length:
-        looked_at = [s[1] for s in spots_of(title, length)]
+    if tried == 1 and at is not None:  # the rest of the scene, unless somebody looked there before
+        looked_at = [s[1] for s in spots_of(title, length)] if length else []
         seconds = [
             round(s, 1)
             for s in (at - BESIDE, at + BESIDE)
-            if 0 <= s <= length - 1 and not any(abs(s - o) <= 1.5 for o in looked_at)
+            if 0 <= s <= (length or 86400) - 1 and not any(abs(s - o) <= 1.5 for o in looked_at)
         ]
         if seconds:
             out.update(pictures=seconds, width=WIDE)
@@ -1237,7 +1706,8 @@ def take_back(title, token, asker):
             f"reported: a wrong name, by {len(there[2]) if there else 0} homes{', so for everybody' if everybody else ''}",
             flush=True,
         )
-        if everybody and title.shared and at is not None and length:
+        # an anime's characters are on no list
+        if everybody and title.shared and at is not None and length and not name.startswith("anilist:"):
             for l, s, seen, left in store.spots.strike(title.shared, round(length), at, name, AROUND):
                 common.tell(title.shared, [l, s, max(seen, 1), left, [], True])
     return len(names)
@@ -1254,19 +1724,21 @@ def wrong_for(title, asker, at):
     ]
 
 
-def told(title, body, said):
-    """The answer. For the new way with cards and with what the app does next."""
+def told(title, body, said, after=None):
+    """The answer. For the new way with cards and with what the app does next. after: that, for an anime, which has rules of its own."""
     if "title" in body:
         return said
     at, length = when(body)
     source = "tmdb" if title.tmdb else "tv" if title.two() else "film"
-    after = what_next(title, body, said, pictures_of(body)[1])
+    after = what_next(title, body, said, pictures_of(body)[1]) if after is None else after
+    if said.get("anime") and not title.people:
+        source = None  # nobody but AniList knows who is in it
     return {
         **cards.of(
             said,
             body.get("language"),
             source,
-            title.whole.is_set() and not title.people,
+            title.whole.is_set() and not title.people and not said.get("anime"),
             bool(after),
             bool(at and length and at >= cards.END * length),
         ),
@@ -1275,11 +1747,183 @@ def told(title, body, said):
     }
 
 
+def drawn_in(text, img, state, reader):
+    """(what the tagger sees in a paused picture of an anime, the numbers of the faces in it by both models, where those faces are). Like faces_in(), it stays for two minutes:
+    the same picture comes again while the characters' own pictures are read. The tagger only looks if there are any faces, or if it knows somebody of this anime by name. What wasn't
+    looked at is None. Each step takes its own turn."""
+    key, now = hashlib.sha256((DRAWN + text).encode()).digest(), time.time()
+    with read_lock:
+        while read and next(iter(read.values()))[0] < now - 120:
+            read.popitem(last=False)
+        # also if nothing is looked at yet, so the picture is only counted once
+        seen, numbers, boxes = read.setdefault(key, (now, (None, None, []), {}))[1]
+    ask, compare = seen is None and bool(state.known), numbers is None
+    if not ask and not compare:
+        return seen, numbers, boxes
+    small, cuts = drawn.small(img), None
+    try:
+        if compare:
+            with turn(person=True):
+                cuts, found = reader.cuts(small)
+        if ask or cuts:
+            with turn(person=True):
+                squares = reader.squares(small)
+            seen = squares.mean(0)
+        if cuts is not None:
+            with turn(person=True):
+                numbers, boxes = (
+                    np.concatenate([reader.numbers(small, cuts), reader.parts(squares, small, cuts)], 1)
+                    if cuts
+                    else np.zeros((0, 2 * drawn.CCIP), np.float32)
+                ), found
+    except Busy:
+        if seen is None:
+            raise  # else the names the tagger knows are better than nothing
+    finally:
+        if seen is not None or numbers is not None:
+            with read_lock:
+                read[key] = now, (seen, numbers, boxes), read[key][2] if key in read else {}
+                read.move_to_end(key)
+                while len(read) > 300:
+                    read.popitem(last=False)
+    return seen, numbers, boxes
+
+
+def tell_drawn(title, body, asker, state, shots, tried, t):
+    """What /look says of an anime: the characters in the paused picture, under who speaks them. state: its characters (anime.Drawn), or False while AniList is still
+    being asked. Only the paused picture counts, no wider than drawn.WIDE. Nothing goes onto the lists: a drawn face is found again at once, and other servers
+    couldn't check it. A name somebody reports is "anilist:" and the character's number, without a face: so it isn't said again around there.
+    """
+    old, (at, length) = "title" in body, when(body)
+    marked = not old or body.get("maybe") is True
+    again = lambda said, after: said if old else told(title, body, said, after)
+    if state is False:
+        return again(
+            dict(people=[], faces=0, known=0, more=True, tmdb=title.tmdb, voices=True, anime=True),
+            dict(wait=2),
+        )
+    state = anime.keep(state)
+    warm(state, True)
+    heard = anime.tongue(body.get("audio"))
+    spoken = state.spoken(heard)
+    base = dict(tmdb=title.tmdb, voices=True, anime=True, **(dict(voice=spoken) if spoken else {}))
+    if not shots:
+        return again(
+            dict(
+                people=[],
+                more=False,
+                **base,
+                **(dict(empty=True) if tried else {}),
+                **advice(title, body, missing=tried > 0, anime=True),
+            ),
+            dict(pictures=[at], width=drawn.WIDE) if not tried and at is not None else {},
+        )
+    # an app with two servers may give each only ten seconds
+    (second, text), *_ = shots
+    img = picture(text)
+    reader = drawn.get(THREADS, t + 8 - time.time())
+    if reader is None:
+        loading = drawn.loading is not None and not drawn.loading.done()
+        return again(dict(people=[], faces=0, known=0, more=loading, **base), dict(wait=2) if loading else {})
+    # the few pictures that are needed are mostly read within that time
+    state.names(reader)
+    state.needed()[0] or state.ready.set()
+    state.begun and state.ready.wait(max(0, min(4, t + 7 - time.time())))
+    blank = empty(img)
+    seen, numbers, boxes = drawn_in(text, img, state, reader)
+    found = state.who(seen, numbers, title.called)
+    called = lambda n: f"anilist:{state.people[n]['id']}"
+    taken = {name for name, _ in wrong_for(title, asker, second)}
+    there = {n: v for n, v in found.items() if called(n) not in taken}
+    if not found and not boxes and blank:
+        return again(
+            dict(
+                people=[],
+                faces=0,
+                known=state.count(title.called),
+                empty=True,
+                more=False,
+                **base,
+                counts=(DRAWN + text, title.key),
+                **advice(title, body, img, True, anime=True),
+            ),
+            {},
+        )
+    report = lambda *places: (
+        dict(report=claim(title, [called(n) for n in places], None, second, length, asker))
+        if marked and second is not None
+        else {}
+    )
+    people, places = {}, {}
+    for n in sorted(there):  # the main characters first, as AniList has them
+        c = state.people[n]
+        face = there[n][1]
+        actor = anime.voice(c, state.home, heard)[0]
+        listed = anime.listed(actor, title.people) if actor else None
+        name = listed["name"] if listed else actor or c["name"]
+        p = people.setdefault(
+            name,
+            dict(
+                name=name,
+                role="",
+                photo=listed["face"] if listed else "",
+                ids={"Tmdb": str(listed["id"])} if listed and listed.get("id") else {},
+                sure=True,
+                characters=[],
+            ),
+        )
+        p["characters"].append(
+            {
+                "id": c["id"],
+                "name": c["name"],
+                "picture": face_of(state, n),
+                **({"box": boxes[face]} if face is not None else {}),
+                **report(n),
+            }
+        )
+        places.setdefault(name, []).append(n)
+    for name, p in people.items():
+        p["role"] = ", ".join(c["name"] for c in p["characters"] if c["name"] != name)
+        p.update(report(*places[name]))
+        box = next((c["box"] for c in p["characters"] if "box" in c), None)
+        if box:
+            p["box"] = box
+    # a face has no name yet. It may get one once the characters' own pictures are read, and a third more do by both models, so it is worth asking again
+    hope = numbers is None or len(numbers) > len(found)
+    if hope and not state.whole.is_set():
+        state.hoped = time.time()
+    left = hope and state.left()
+    more = bool(left) and left <= 90
+    wait = max(2, min(20, round(left))) if more else 0
+    print(
+        f"look: an anime, {len(boxes)} faces, {len(there)} characters, {sum(v[0] is not None for v in there.values())} by name and {sum(v[1] is not None for v in there.values())} by face, {img.shape[1]} wide, {time.time()-t:.2f} s",
+        flush=True,
+    )
+    said = dict(
+        people=list(people.values()),
+        faces=max(len(boxes), len(there)),
+        known=state.count(title.called),
+        more=more,
+        **(dict(again=wait) if more else {}),
+        **base,
+        counts=(DRAWN + text, title.key),
+        taken=bool(found) and not there,
+        **advice(title, body, img, anime=True, off=second - at if None not in (second, at) else 0),
+    )
+    # an app as before 1.3 doesn't ask an anime again, so this one counts
+    return {**said, "final": True} if old else told(title, body, said, dict(wait=wait) if more else {})
+
+
 def tell_who(body, asker, app):
+    # with ANIME each home has its share, see NEW_ANIME
     t = time.time()
     key, old, (shots, tried) = body.get("title"), "title" in body, pictures_of(body)
     shown, soon = bool(shots), not old or body.get("soon") is True
-    title = find(key) if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{32}", key) else None
+    title = (
+        find(key, asker=asker if ANIME else None)
+        if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{32}", key)
+        else None
+    )
     if not title and old and not body.get("ids"):
         return (
             dict(
@@ -1294,12 +1938,18 @@ def tell_who(body, asker, app):
         title.who.wait(8)
         wrong = take_back(title, body["report"], asker)
         app and uses.trouble(app, *["names reported as wrong"] * wrong)
+    late = ANIME and not title.who.is_set()  # nobody knows yet what this is
+    # as long as around() waits
+    if late and not shown:
+        late = not title.who.wait(1 if not old and body.get("at") is not None else 8)
+    if ANIME and not late and (state := sketched(title, t + (8 if shown else 3) - time.time())) is not None:
+        return tell_drawn(title, body, asker, state, shots, tried, t)
     if not shown:
         return told(
             title,
             body,
             {
-                **around(title, body, asker),
+                **around(title, body, asker, late),
                 **(dict(empty=True) if tried else {}),
                 **advice(title, body, missing=tried > 0),
             },
@@ -1312,13 +1962,20 @@ def tell_who(body, asker, app):
     (at, length), doubts, close = when(body), [], {}
     try:
         found = faces_in(text, img)
+        # by now we know: an anime
+        if (
+            late
+            and title.who.wait(8 if found or old else 1)
+            and (state := sketched(title, t + 8 - time.time())) is not None
+        ):
+            return tell_drawn(title, body, asker, state, shots, tried, t)
         # says nothing about who is there
         if not found and empty(img):
             return told(
                 title,
                 body,
                 {
-                    **around(title, body, asker),
+                    **around(title, body, asker, late),
                     "faces": 0,
                     "known": len(title.known),
                     "empty": True,
@@ -1329,6 +1986,9 @@ def tell_who(body, asker, app):
         # the subtitles help to tell people apart
         spent = time.time() - t
         title.heard.wait(max(0, title.start + 2.5 - time.time()) if title.main else 12)
+        # the cast came in the meantime: an anime
+        if late and title.who.is_set() and (state := sketched(title, t + 8 - time.time())) is not None:
+            return tell_drawn(title, body, asker, state, shots, tried, t)
         while True:  # the first look at a title in two days: its cast photos may still be on their way
             doubts = []
             people = faces.name(
@@ -1378,8 +2038,15 @@ def tell_who(body, asker, app):
         for p in people
         if p["name"] in cast
     ]
+    # numbers that tell a good picture from a bad one
+    off = second - at if None not in (second, at) else 0
+    nobody_sure = (
+        ""
+        if any(p["sure"] for p in people)
+        else f"; nobody: {h} high, light {img.mean():.0f}, {black(img):.0%} black, {off:+.1f} s from the pause, {len(others)} of {tried - 1} from close by"
+    )
     print(
-        f"look: {len(found)} faces, {len(people)} names, {img.shape[1]} wide, {spent:.2f} s, {time.time()-t:.2f} s in all",
+        f"look: {len(found)} faces, {len(people)} names, {img.shape[1]} wide, {spent:.2f} s, {time.time()-t:.2f} s in all{nobody_sure}",
         flush=True,
     )
     if title.shared and second is not None and length:
@@ -1392,6 +2059,7 @@ def tell_who(body, asker, app):
     )
     # with a title as before 1.3, when apps decided that themselves
     more = not title.ready.is_set() and (old or sum(p["sure"] for p in people) < len(found))
+    dark = not found and black(img) > 0.7
     said = dict(
         people=people,
         faces=len(found),
@@ -1401,7 +2069,8 @@ def tell_who(body, asker, app):
         voices=title.only_heard(),
         counts=(text, title.key),
         taken=taken,
-        **advice(title, body, img),
+        dark=dark,
+        **advice(title, body, img, dark=dark, off=off, alone=tried > len(shots)),
     )
     if not marked:
         return said
@@ -1557,7 +2226,7 @@ class Handler(BaseHTTPRequestHandler):
         patience.done(self.connection)
         path = self.inside()
         if path and path.startswith("/look?face="):
-            self.show(album.get(path[11:]))
+            self.show(album.get(path[11:]) or ANIME and drawn_face(path[11:]))
         elif path == "/health":
             self.answer(
                 dict(
@@ -1566,6 +2235,7 @@ class Handler(BaseHTTPRequestHandler):
                     faces=len(met),
                     shares=common.on,
                     **store.counts(),
+                    **(dict(anime=len(anime.drawings)) if ANIME else {}),
                     **(
                         dict(apps=uses.told(None if self.app == next(iter(KEYS.values())) else self.app))
                         if self.app
@@ -1579,7 +2249,7 @@ class Handler(BaseHTTPRequestHandler):
             self.lost()
 
     def show(self, raw):
-        """The cut-out of a face it wasn't sure about, see doubt.py."""
+        """The cut-out of a face it wasn't sure about, see doubt.py, or the picture of an anime's character."""
         if not raw:
             return self.answer(dict(error="gone", hint="Such a picture is only there for ten minutes."), 404)
         try:
@@ -1657,19 +2327,20 @@ class Handler(BaseHTTPRequestHandler):
             said = tell(body, self.home(), self.app)
             if isinstance(said, dict):
                 # counts: which picture that was
-                trouble, counts, taken = (
+                trouble, counts, taken, dark, final = (
                     said.pop("trouble", []),
                     said.pop("counts", None),
                     said.pop("taken", False),
+                    said.pop("dark", False),
+                    said.pop("final", False),
                 )
-                if self.app and not said["more"]:
-                    before, why = (
-                        counted(*counts, nobody(said, taken), self.app, self.home())
+                if self.app and (final or not said["more"]):
+                    before, why, trouble = (
+                        counted(*counts, nobody(said, taken, dark), self.app, self.home(), trouble)
                         if counts
-                        else (None, None)
+                        else (None, None, trouble)
                     )
-                    if before is None:
-                        uses.trouble(self.app, *trouble)
+                    uses.trouble(self.app, *trouble)
                     if counts:
                         uses.looked(self.app, why, before)
             self.answer(*(said if isinstance(said, tuple) else (said,)))
@@ -1693,7 +2364,7 @@ class Server(ThreadingHTTPServer):
         super().shutdown_request(request)
 
     def process_request(self, request, address):
-        if threading.active_count() < ROOM + 42:
+        if threading.active_count() < ROOM + (51 if ANIME else 42):
             patience.begin(request)
             return super().process_request(request, address)
         try:
@@ -1724,6 +2395,12 @@ def forget(now):
     for i, (used, a) in enumerate(old):
         if used < now - 2 * DAY or len(old) - i > 40000:
             met.pop(a, None)
+    if ANIME:
+        anime.forget(now)
+        drawn.drop() and print("anime: the models are put away, nobody needed them for an hour", flush=True)
+        for token, (state, _) in list(drawn_faces.items()):
+            if anime.drawings.get(state.number) is not state:
+                drawn_faces.pop(token, None)
 
 
 def tidy():
@@ -1740,5 +2417,7 @@ if __name__ == "__main__":
     threading.Thread(target=uses.keep, daemon=True).start()
     if not casts.KEY:
         print("TMDB_KEY is missing: films will show far fewer people", flush=True)
+    if ANIME:
+        print("anime is on: characters and who speaks them, from AniList", flush=True)
     print("ready", store.counts(), f"{READERS} at once", flush=True)
     Server(("0.0.0.0", int(os.environ.get("PORT", "8791"))), Handler).serve_forever()

@@ -10,13 +10,15 @@ This is the server. You host it, your app sends it a small picture, and it answe
 
 All servers also share what they find. If somebody anywhere already paused at that scene, your app can show the names at once.
 
+In anime it knows the drawn characters, and who speaks them.
+
 In true stories it can also tell your app who the real people were. You decide whether your app shows them.
 
-**[Start the server](#start-the-server) · [Build it into your app](#build-it-into-your-app) · [True stories](#true-stories) · [For an app with many users](#for-an-app-with-many-users) · [The shared list](#the-shared-list) · [Settings](#settings) · [Privacy](#privacy) · [Rules](#rules)**
+**[Start the server](#start-the-server) · [Build it into your app](#build-it-into-your-app) · [Anime](#anime) · [True stories](#true-stories) · [For an app with many users](#for-an-app-with-many-users) · [The shared list](#the-shared-list) · [Settings](#settings) · [Privacy](#privacy) · [Rules](#rules)**
 
 ## Start the server
 
-Two processor cores, 1 GB of free memory and 700 MB of disk are enough. It runs on Intel, AMD and ARM machines and needs no graphics card.
+Two processor cores, 1 GB of free memory and 1.2 GB of disk are enough. It runs on Intel, AMD and ARM machines and needs no graphics card.
 
 1. Get a free API key from [TMDB](https://www.themoviedb.org/settings/api). That's where the cast of films comes from, and pictures from the film itself, so the server also knows people in costume or make-up. Without it the server still works, but films show far fewer people: *Knives Out* has 11 instead of 31.
 2. Save this as `docker-compose.yml`, with your key in it, and run `docker compose up -d`:
@@ -183,7 +185,7 @@ The same answer also has the raw data. An app that uses it has to be updated for
 | `empty` | `true` if there's nothing to see in the picture, as with copy-protected video, or if you couldn't take one. Then `people` are those others found there. |
 | `more` | `true` if somebody has no name yet and it's still learning the faces of the cast |
 | `tmdb` | `true` if some of it is from TMDB. Then your app has to say so, see [Rules](#rules). |
-| `voices` | `true` for cartoons: nobody to see |
+| `voices` | `true` for cartoons: nobody to see, only drawn characters in an [anime](#anime) |
 
 If somebody says that's not them, send the same request again with their `report`. For that home, X-Ray doesn't give that face this name any more. If a second home says so at least ten minutes later, it counts for everybody. It's just as real while you're testing: if you report a right name, you won't see it in that title again until two days after it was last watched.
 
@@ -239,6 +241,28 @@ For everybody who plays in a title, and all places where somebody was found, ask
 | `spots` | Length of the video, second, names, and how many servers looked |
 | `more` | `true` while it is still finding out who else plays in it. Ask again a few seconds later. |
 | `title` | Before version 1.3, `/look` needed this instead of `ids`. That still works. If the server doesn't know it any more, it answers `404`, and you ask `/cast` again. |
+
+## Anime
+
+Pause an anime, and the cards are the drawn characters: their picture, their name, and who speaks them. A card opens that actor. If your app draws the `cards` and does what `next` says, there's nothing to change.
+
+It names nearly everybody in popular shows and more than half in less-known ones: 126 of 209 characters who could be seen clearly, in 348 pauses of 29 anime. Between 1 and 5 of 100 names were wrong, depending on the pictures.
+
+It's about as quick as with real people. Only the first pause in an anime nobody watched yet can take 5 to 40 seconds, because your server first has to see what everybody looks like. If your app sends its first request when the video starts, that's mostly done before anybody pauses.
+
+| You can also send | What it is |
+| --- | --- |
+| `audio` | The language your viewer hears, such as `en` or `eng`. The cards name the voices of that language then, if AniList has them. Otherwise it's the language the anime was made in. |
+
+| In the raw data | What it is |
+| --- | --- |
+| `anime` | `true` if it's one it knows. `voices` is `true` as well, so an app that knows nothing about anime goes on as in every cartoon. |
+| `characters` | On each of the `people`, who are the actors here: whom of theirs you see, with `id` at AniList, `name`, `picture`, `box` and `report` |
+| `voice` | The language of these voices |
+
+- Your server asks [AniList](https://anilist.co) who the characters are, and only for an anime somebody watches. Their pictures are only in memory, and your app gets them from your server.
+- Nothing of an anime goes onto the shared list: a drawn face is found again just as quickly.
+- `ANIME: "0"` turns it off. It also stays off if the container may use less than 1 GB of memory.
 
 ## True stories
 
@@ -324,6 +348,7 @@ So that nobody can poison the list:
 | `WEB_APPS` | none | Only for apps that run in a browser: their addresses, with commas between them, such as `https://jellyfin.example.com` |
 | `PER_HOME` | `60` | How often one home may ask in a minute. `0` is no limit. |
 | `PROXY_HEADER` | none | Behind a proxy: the header with the visitor's address, such as `X-Forwarded-For` |
+| `ANIME` | `1` | The drawn characters in an [anime](#anime). With `0` it's a cartoon like every other, and AniList is never asked. |
 | `READERS` | `1` | How many pictures it can look at together. Each one more takes about 350 MB of memory. |
 | `THREADS` | `2` | How many processor cores it may use for a picture |
 | `CONTACT` | none | A web page or an address where Wikidata can reach you. It answers 200 questions a minute then instead of 10, which helps if your users watch many different films. |
@@ -333,14 +358,14 @@ So that nobody can poison the list:
 - Your server throws a picture away as soon as it has looked at it, and it doesn't keep who asked. Only if it isn't sure about somebody, the cut-out of that face stays in memory for ten minutes, so your app can show it. The faces of a picture stay for two minutes, as numbers, because apps often send the same one again.
 - The faces of a cast are only in memory, as numbers, and gone two days after somebody last watched the title. They come from photos of the actors and from pictures of the film or show at TMDB and TVmaze.
 - The shared list doesn't keep addresses or times of day. It marks every look, so a server counts once and a bad one can be locked out. The mark is different in every title, so it doesn't show what else somebody watches.
-- To know the cast, your server asks TMDB, TVmaze, Wikidata and Wikimedia, and a subtitle site to learn which characters are mentioned.
+- To know the cast, your server asks TMDB, TVmaze, Wikidata and Wikimedia, and a subtitle site to learn which characters are mentioned. For an anime it also asks AniList.
 
 It only compares a face with the cast of that one title, so it can't tell you who a stranger is. If you run it for other people, look up what the law in your country says about recognising faces.
 
 ## Rules
 
 - Free for everything that doesn't earn money, see [LICENSE](LICENSE). If your app does, ask first.
-- Name the sources in your app. `credit` has the right words for it: "Cast: TVmaze" for shows, "Cast: Wikidata, photos: TVmaze" for films. If it says "Cast: TMDB, TVmaze", or if the answer has `"tmdb": true`, your app also needs [their logo](https://www.themoviedb.org/about/logos-attribution) and this sentence: "This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB."
+- Name the sources in your app. `credit` has the right words for it: "Cast: TVmaze" for shows, "Cast: Wikidata, photos: TVmaze" for films. For an anime it adds "Characters: AniList". If it says "Cast: TMDB, TVmaze", or if the answer has `"tmdb": true`, your app also needs [their logo](https://www.themoviedb.org/about/logos-attribution) and this sentence: "This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB."
 - If you show the real people: "Wikidata, photos: Wikimedia", with `by` next to each photo, and "Text: Wikipedia" for their text.
 - There's no guarantee that a name is right or that the shared list is always there.
 

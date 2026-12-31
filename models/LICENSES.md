@@ -7,6 +7,19 @@
 | sface.onnx | what a face looks like | OpenCV Zoo | Apache-2.0 |
 | edgeface_base.onnx | what a face looks like | github.com/otroshi/edgeface (Idiap), file from huggingface.co/yakhyo/uniface-weights | BSD-3-Clause |
 
+Only with ANIME=1, in the folder anime:
+
+| File | What it does | From | Licence |
+| --- | --- | --- | --- |
+| faces.onnx | finds drawn faces | huggingface.co/deepghs/anime_face_detection | MIT |
+| tagger.onnx, tagger-head.npy, tagger-names.json, strangers-seen.npy | knows characters by name, and how alike two pictures look | huggingface.co/opoeci6/vblis-anime-characters, made from SmilingWolf's WD ViT tagger v3 | Apache-2.0 |
+| ccip.onnx, strangers.npy | says whether two drawn faces are the same character | huggingface.co/deepghs/ccip_onnx | OpenRAIL |
+
+The tagger and CCIP are changed: get_models.py makes them smaller, for smaller pictures and with 8-bit numbers.
+
+Apache-2.0 is in Apache-2.0.txt. OpenRAIL means that everybody may use, change and pass on a model, but not to break the law or to harm people
+(https://huggingface.co/blog/open_rail). That also goes for the changed file.
+
 Idiap's own page on Hugging Face says CC BY-NC-SA 4.0 for the same EdgeFace model. Both allow sharing it for free with credit; ask Idiap before anybody earns money with it.
 
 EdgeFace notice, which has to travel with the file:
@@ -29,6 +42,6 @@ EdgeFace notice, which has to travel with the file:
     INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
     OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-Cast and photos: TVmaze (CC BY-SA), Wikidata (CC0). Subtitles are only read to count names, never shown or kept.
+Cast and photos: TVmaze (CC BY-SA), Wikidata (CC0). Characters: AniList. Subtitles are only read to count names, never shown or kept.
 With a key also TMDB: This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB. Their terms don't allow
 use in connection with machine learning without asking them: see ../README.md.

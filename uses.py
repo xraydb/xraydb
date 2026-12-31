@@ -15,20 +15,26 @@ NOBODY = "SELECT name, why, SUM(pictures) FROM app_nobody WHERE day > ? GROUP BY
 KEEP, WEEK = 400, 7  # days
 
 
-def nobody(said, taken):
-    """Why nobody in a paused picture has a sure name, in a few words, or "" if somebody has. said: what /look answers. taken: somebody would have one if it hadn't been reported."""
-    if any(p["sure"] and "box" in p for p in said["people"]):
+def nobody(said, taken, dark=False):
+    """Why nobody in a paused picture has a sure name, in a few words, or "" if somebody has. said: what /look answers. taken: somebody would have one if it hadn't been reported.
+    dark: it is nearly all black."""
+    # the tagger of an anime knows who is there, but not where
+    if any(p["sure"] and ("box" in p or said.get("anime")) for p in said["people"]):
         return ""
-    reasons = {
-        "a black picture": said.get("empty"),
-        "a cartoon": said["voices"],
-        "no face in it": not said["faces"],
-        "no photos of the cast": not said["known"],
-        "the name was reported before": taken,
-        "only names from close by": said.get("around"),
-        "only a question mark": said.get("maybe"),
-    }
-    return next((why for why, so in reasons.items() if so), "a face it doesn't know")
+    reasons = (
+        ("a black picture", said.get("empty")),
+        ("the name was reported before", said.get("anime") and taken),
+        ("nobody it knows in an anime", said.get("anime")),
+        ("a cartoon", said["voices"]),
+        ("a mostly black picture", dark),
+        ("no face in it", not said["faces"]),
+        ("no photos of the cast", not said["known"]),
+        ("the name was reported before", taken),
+        ("only names from close by", said.get("around")),
+        ("only a question mark", said.get("maybe")),
+        ("hardly any photos of the cast", said["known"] <= 3),
+    )
+    return next((why for why, so in reasons if so), "a face it doesn't know")
 
 
 class Uses:

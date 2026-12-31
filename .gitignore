@@ -2,3 +2,5 @@
 data/
 __pycache__/
 models/*.onnx
+models/anime/*.onnx
+models/anime/tagger-*
