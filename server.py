@@ -44,7 +44,7 @@ from spots import CUT, cant_tell, near, plain, together
 from store import Store
 from uses import Uses, nobody
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 # bytes in one question: three pictures fit even with the best quality. The front doors have the same limit
 MOST = 3_000_000
 # so many pictures at the same time, about 350 MB of memory each

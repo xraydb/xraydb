@@ -751,7 +751,7 @@ class Drawn:
             order, pictures = self.order, self.pictures
         said = None if called is None else [called.get(str(self.people[n]["id"]), 0) for n in order]
         for c, (_, face) in (
-            pictures.named(numbers, said) if pictures is not None and numbers is not None else {}
+            pictures.named(numbers, said, seen) if pictures is not None and numbers is not None else {}
         ).items():
             found.setdefault(order[c], [None, None])[1] = face
         return found

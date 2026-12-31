@@ -246,7 +246,7 @@ For everybody who plays in a title, and all places where somebody was found, ask
 
 Pause an anime, and the cards are the drawn characters: their picture, their name, and who speaks them. A card opens that actor. If your app draws the `cards` and does what `next` says, there's nothing to change.
 
-It names nearly everybody in popular shows and more than half in less-known ones: 126 of 209 characters who could be seen clearly, in 348 pauses of 29 anime. Between 1 and 5 of 100 names were wrong, depending on the pictures.
+It names nearly everybody in popular shows and more than half in less-known ones: 132 of 209 characters who could be seen clearly, in 348 pauses of 29 anime. Between 1 and 5 of 100 names were wrong, depending on the pictures.
 
 It's about as quick as with real people. Only the first pause in an anime nobody watched yet can take 5 to 40 seconds, because your server first has to see what everybody looks like. If your app sends its first request when the video starts, that's mostly done before anybody pauses.
 

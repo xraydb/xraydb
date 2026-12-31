@@ -6,14 +6,14 @@ finder for drawn faces (deepghs/anime_face_detection, MIT) says where the faces 
 (deepghs/ccip_onnx, OpenRAIL), which says whether two drawn pictures show the same character, and by what the tagger saw in the squares around the face, which comes with its one
 look. With a few clues to who can be there at all, that gives each character a chance (Pictures).
 
-Counted on 288 paused pictures of 24 anime with 177 characters clearly in them, each anime judged by numbers the others had taught: it names 84 of
-the 151 in the less-known ones, 99 right names in all with those who are hard to see, and 1 wrong; and 23 of the 26 in three popular ones. Version 1.5.0 asked a little less of a
-name and had 87, 103 and 1. But with the same pictures dark, hazy or in coloured light it had 38 wrong names among 890 right ones, now 27 among 855; and if somebody isn't on
-AniList's list at all, their face gets a wrong name in 11 of 261 pictures instead of 15. Until 1.5 only main characters were compared, by CCIP alone, and that named 44 and 21.
+Counted on 288 paused pictures of 24 anime with 177 characters clearly in them, each anime judged by numbers the others had taught: it names 88 of
+the 151 in the less-known ones, 104 right names in all with those who are hard to see, and 1 wrong; and 24 of the 26 in three popular ones. With the same pictures dark, hazy or in
+coloured light it has 37 wrong names among 924 right ones; and if somebody isn't on AniList's list at all, their face gets a wrong name in 13 of 261 pictures. Until 1.5 only main
+characters were compared, by CCIP alone, and that named 44 and 21.
 The models are the makers' own ones made small (get_models.py): they look at smaller pictures and are kept in 8-bit numbers, a tenth of the time and a quarter of the memory of
 the big ones."""
 
-import concurrent.futures, json, os, re, threading, time
+import concurrent.futures, json, os, re, threading, time, unicodedata
 import cv2, numpy as np
 
 MODELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "anime")
@@ -33,8 +33,8 @@ SEEN = 0.85  # the tagger's makers count a character as found from here
 IS_A_FACE, ONE_FACE = 0.3, 0.7
 # pixels: the cut around a face in a paused picture, and in a character's own picture
 LEAST, OWN_LEAST = 44, 32
-# how sure the faces have to be of a character, see Pictures. From here, 1 name in 100 was wrong; from 0.5 there would be a tenth more names, and 1 in 25 wrong. 0.7 until 1.5.1
-SURE = 0.75
+# how sure the faces have to be of a character, see Pictures. From here, 1 name in 100 was wrong; from 0.5 there would be a tenth more names, and 1 in 25 wrong. 1.5.1 had 0.75: of the names it lost with that, 9 in 10 were right
+SURE = 0.7
 # so much spread there is at least among CCIP's differences; with fewer characters than this at AniList, those who are missing there got the names of the small parts; so many numbers CCIP has for a face
 CALM, FEW, CCIP = 0.04, 10, 768
 # what each clue counts, learned on 24 anime
@@ -47,7 +47,8 @@ BOTH = dict(
     never=-2.0,
     unsaid=-1.28,
     silent=-1.24,
-    unlike=0.2,
+    unlike=0.05,
+    seen=3.0,
     nobody=8.12,
 )
 # the same until the tagger has seen the characters' own pictures, too
@@ -61,6 +62,7 @@ EARLY = dict(
     unsaid=-1.2,
     silent=-1.51,
     unlike=0.2,
+    seen=3.0,
     nobody=7.82,
 )
 # characters of a title, and faces in one paused picture: the biggest ones
@@ -83,8 +85,10 @@ MEAN, SPREAD = (
     np.array([0.26862954, 0.26130258, 0.27577711], np.float32)[:, None, None],
 )
 
-# Tanjirou is tanjiro, Yuuji is yuji
-simple = lambda s: re.sub(r"ou|oo", "o", re.sub(r"uu", "u", re.sub(r"[^a-z0-9]", "", s.lower())))
+# Tanjirou is tanjiro, Yuuji is yuji, and so are Tanjirō and Yūji
+simple = lambda s: re.sub(
+    r"ou|oo", "o", re.sub(r"uu", "u", re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", s.lower())))
+)
 
 
 def parts(tag):
@@ -505,8 +509,8 @@ class Likeness:
 class Pictures:
     """What is known of the characters of one anime, to say who a face is: a sum of a few clues for each character, against a fixed number for nobody we know, as chances that make one
     together. How alike the face is to their pictures counts most, for CCIP and for the tagger (what it saw in the squares around the face). Then whether they can be there at all:
-    AniList has those who matter most first, and the subtitles of this very episode name most of those who are in it.
-    """
+    AniList has those who matter most first, the subtitles of this very episode name most of those who are in it, and whom the tagger knows in the whole picture is most likely the face
+    that is most like them: without that, Gojo's face got Megumi's name while the tagger was sure of Gojo."""
 
     def __init__(self, known, main, place, strangers, named=None):
         """known: [numbers of a character's pictures], in the order of their names, each by CCIP or all of them by both models; main: which of them are main characters; place: where they are on
@@ -552,16 +556,19 @@ class Pictures:
             unlike=unlike,
         )
 
-    def chances(self, faces, said=None):
-        """Faces x (characters and nobody)."""
-        how, clues = BOTH if self.both else EARLY, self.clues(faces, said)
+    def chances(self, faces, said=None, whole=None):
+        """Faces x (characters and nobody). whole: what the tagger saw in the whole picture. Whoever it knows there by name is one of the faces, so that counts for the one most like them."""
+        how, clues, (which, head) = BOTH if self.both else EARLY, self.clues(faces, said), self.by_name
         out = sum(how[k] * v for k, v in clues.items()) - (99 * ~self.main if len(self.main) < FEW else 0)
-        return share(np.concatenate([out, np.full((len(faces), 1), how["nobody"])], 1))
+        table = lambda: share(np.concatenate([out, np.full((len(faces), 1), how["nobody"])], 1))
+        if which and whole is not None and len(faces):
+            out[table()[:, which].argmax(0), which] += how["seen"] * chances(whole, head)
+        return table()
 
-    def named(self, faces, said=None):
+    def named(self, faces, said=None, whole=None):
         """{character: (how sure, which face)} for a picture, by the numbers of its faces. Each face has one favourite, and each character one face."""
         found = {}
-        for face, row in enumerate(self.chances(faces, said)[:, :-1] if len(faces) else ()):
+        for face, row in enumerate(self.chances(faces, said, whole)[:, :-1] if len(faces) else ()):
             c = int(np.argmax(row))
             if row[c] >= SURE and row[c] > found.get(c, (0,))[0]:
                 found[c] = float(row[c]), face
