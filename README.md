@@ -198,7 +198,9 @@ The two from a few seconds before and after are worth it: in 174 pauses in 16 fi
 - **ExoPlayer, Media3:** [`FrameExtractor`](https://developer.android.com/media/media3/inspector/extract-frames) gives a `Bitmap` of any second, and `presentationTimeMs` is the second it's really from. That one belongs into `at`.
 - **mpv:** a second, invisible player can take them.
 
-This is how players give the paused picture:
+Both open the video a second time, and that can hang. Your users bring their own videos, and if those come through Cloudflare, their server can stop answering for about two minutes after a pause. You can't change that from your app, so give up on these two after a few seconds and send only their `at`. If a user asks why: in their own Cloudflare, they can turn off **HTTP/2 to Origin** for their domain (Speed > Settings > Protocol Optimization).
+
+The paused picture doesn't need any of that. Take it from the screen, as in this table, and not by opening the video again. Then it's exactly what the viewer sees, and nothing has to load:
 
 | Player | How |
 | --- | --- |
